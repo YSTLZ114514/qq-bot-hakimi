@@ -1158,8 +1158,8 @@ class AmbientGate:
         while dq and now - dq[0] >= window:
             dq.popleft()
 
-    def _image_check(self, chat_key, now, fingerprints):
-        """(ok, reason). Records every sighting so a picture is judged once per dedup window."""
+    def _image_check(self, chat_key, now, fingerprints, commit: bool = True):
+        """(ok, reason). Records every sighting when commit=True so a picture is judged once per dedup window."""
         seen = self.image_seen[chat_key]
         for fp, ts in list(seen.items()):
             if now - ts < self.image_dedup_secs:
@@ -1168,11 +1168,12 @@ class AmbientGate:
         dup = any(
             fp in seen and now - seen[fp] < self.image_dedup_secs for fp in fingerprints
         )
-        for fp in fingerprints:
-            seen.pop(fp, None)
-            seen[fp] = now
-        while len(seen) > 300:
-            seen.popitem(last=False)
+        if commit:
+            for fp in fingerprints:
+                seen.pop(fp, None)
+                seen[fp] = now
+            while len(seen) > 300:
+                seen.popitem(last=False)
         if dup:
             return False, "image_dup"
         hist = self.image_hist[chat_key]
@@ -1181,13 +1182,21 @@ class AmbientGate:
             return False, "image_budget"
         return True, ""
 
-    def allow(self, chat_key: str, now: float, image_only=False, fingerprints=(), admin_present: bool = False) -> tuple:
-        """Decide (and on success record) one ambient dispatch. Returns (ok, reason)."""
+    def allow(
+        self,
+        chat_key: str,
+        now: float,
+        image_only=False,
+        fingerprints=(),
+        admin_present: bool = False,
+        commit: bool = True,
+    ) -> tuple:
+        """Decide (and on commit=True record) one ambient dispatch. Returns (ok, reason)."""
         counts_image = bool(
             image_only and self.image_budget and not self.in_convo(chat_key, now)
         )
         if counts_image:
-            ok, reason = self._image_check(chat_key, now, list(fingerprints or ()))
+            ok, reason = self._image_check(chat_key, now, list(fingerprints or ()), commit=commit)
             if not ok:
                 return False, reason
         last = self.last_dispatch.get(chat_key, 0.0)
@@ -1200,15 +1209,16 @@ class AmbientGate:
         self._trim(hist, now, 3600.0)
         eff_max_hour = (self.max_per_hour * 2) if (admin_present and self.max_per_hour > 0) else self.max_per_hour
         if not bypass_hour_cap and eff_max_hour > 0 and len(hist) >= eff_max_hour:
-            if now - self._cap_logged_at.get(chat_key, 0.0) > 600:
+            if commit and now - self._cap_logged_at.get(chat_key, 0.0) > 600:
                 self._cap_logged_at[chat_key] = now
                 log(f"Ambient hourly cap reached in {chat_key} ({eff_max_hour}/h); lurking quietly")
             return False, "hour_cap"
-        self.last_dispatch[chat_key] = now
-        if not bypass_hour_cap:
-            hist.append(now)
-        if counts_image:
-            self.image_hist[chat_key].append(now)
+        if commit:
+            self.last_dispatch[chat_key] = now
+            if not bypass_hour_cap:
+                hist.append(now)
+            if counts_image:
+                self.image_hist[chat_key].append(now)
         return True, ""
 
     def _set_streak(self, chat_key: str, value: int):
@@ -1269,6 +1279,7 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
         # Picture(s) with no meaningful text, and stable ids of those pictures
         "image_only": False,
         "image_fps": [],
+        "bare_at_or_reply": False,
     }
 
     if (BOT_QQ_ID and uid == BOT_QQ_ID) or uid in IGNORED_BOT_QQ_IDS:
@@ -1328,12 +1339,15 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
     res["plain_text"] = plain
     low = plain.lower()
 
-    # cc-connect's parseMessage ignores messages with empty text and no image/file/record
-    # (e.g. bare @bot with no text, or QQ face/forward/json-only messages). Never mark a
-    # group busy for something cc-connect drops silently without invoking agy-acp-wrapper.
+    # cc-connect's parseMessage ignores messages with empty text and no image/file/record.
+    # For a bare @bot or reply-to-bot with no text, flag `bare_at_or_reply` so ws-guard
+    # injects a tiny cue text before forwarding to cc-connect instead of silently dropping it!
     if not plain and not has_media:
-        res["ignore"] = True
-        return res
+        if mentioned_bot or replied_to_bot:
+            res["bare_at_or_reply"] = True
+        else:
+            res["ignore"] = True
+            return res
 
     direct_name = any(n in low for n in DIRECT_CALL_NAMES)
     soft_cue = (
@@ -1675,7 +1689,7 @@ class GuardBridge:
         ts = float(self.admin_last_seen_in_group.get(chat_key) or 0.0)
         return ts > 0.0 and (time.time() - ts) <= ADMIN_PRESENCE_WINDOW_SECS
 
-    def ambient_allow(self, chat_key: str, info) -> bool:
+    def ambient_allow(self, chat_key: str, info, commit: bool = True) -> bool:
         """Single gate for every unaddressed (lurking) dispatch path."""
         info = info or {}
         admin_here = self.is_admin_active_in_group(chat_key)
@@ -1685,6 +1699,7 @@ class GuardBridge:
             image_only=bool(info.get("image_only")),
             fingerprints=info.get("image_fps") or (),
             admin_present=admin_here,
+            commit=commit,
         )
         if not ok and reason.startswith("image"):
             log(f"Skipped unaddressed picture in {chat_key} ({reason})")
@@ -1931,6 +1946,10 @@ class GuardBridge:
                         self.record_skipped(prev[3])
                     self.latest_ambient[chat_key] = (raw, False, time.time(), info)
                 return
+            if not is_priority and not is_soft:
+                if not _ambient_listen_enabled() or not self.ambient_allow(chat_key, info, commit=True):
+                    self.record_skipped(info)
+                    return
             raw, role = self._merge_deferred_into_raw(chat_key, raw, role, is_priority, info)
             self.group_rate_record()
             self.mark_chat_busy(chat_key, actor_role=role)
@@ -2286,6 +2305,21 @@ class GuardBridge:
                     obj, bot_qq_id=BOT_QQ_ID, ignored_bot_ids=IGNORED_BOT_QQ_IDS
                 )
             info = analyze_inbound_group_event(obj, self.bot_msg_id_set)
+            if info.get("bare_at_or_reply"):
+                cue = "（只@了你，请看上面刚发的几条群聊消息自然回应）"
+                msg_val = obj.get("message")
+                if isinstance(msg_val, list):
+                    obj = dict(obj)
+                    obj["message"] = list(msg_val) + [{"type": "text", "data": {"text": cue}}]
+                elif isinstance(msg_val, str):
+                    obj = dict(obj)
+                    obj["message"] = (msg_val + " " + cue).strip()
+                else:
+                    obj = dict(obj)
+                    obj["message"] = [{"type": "text", "data": {"text": cue}}]
+                obj["raw_message"] = (str(obj.get("raw_message") or "") + " " + cue).strip()
+                raw = json.dumps(obj, ensure_ascii=False)
+                info["plain_text"] = cue
             chat_key = f"g:{info['group_id']}"
             repeat = (
                 self.track_repeat(chat_key, obj, info)
@@ -2408,7 +2442,7 @@ class GuardBridge:
                     self.latest_ambient[chat_key] = (raw, False, time.time(), info)
                 return
 
-            if not info["soft_call"] and not self.ambient_allow(chat_key, info):
+            if not info["soft_call"] and not self.ambient_allow(chat_key, info, commit=False):
                 self.record_skipped(info)
                 return
 

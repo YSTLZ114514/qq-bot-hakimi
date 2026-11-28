@@ -360,9 +360,9 @@ class TestRuntimeAndChatIntegration(unittest.TestCase):
         self.assertEqual(len(bot_permissions.CAPABILITY_CATALOG), 20)
         self.assertIn("group_requests.py", build_packages.CORE_PY_FILES)
 
-        # Plugin count stays 15 and qq_actions exposes group_join_approve + requests view
+        # Built-in plugins count (20) and qq_actions exposes group_join_approve + requests view
         plugins = bot_plugins.discover_plugins(force=True)
-        self.assertEqual(len(plugins), 15)
+        self.assertEqual(len(plugins), 20)
         qa = plugins["qq_actions"]
         self.assertIn("group_join_approve", qa.capabilities)
         self.assertIn("requests", qa.related_views)

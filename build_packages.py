@@ -45,6 +45,12 @@ CORE_PY_FILES = [
     "agy-acp-wrapper.py",
     "onebot-ws-guard.py",
     "onebot_common.py",
+    "gemini_api_client.py",
+    "gemini_acp_backend.py",
+    "billing.py",
+    "bili_surf.py",
+    "companion.py",
+    "set_gemini_key.py",
     "bot_permissions.py",
     "bot_plugins.py",
     "token_usage.py",
@@ -133,6 +139,11 @@ def _load_forbidden_strings():
     _add_csv(env_data.get("ADMIN_QQ_IDS"))
     _add_csv(env_data.get("IGNORED_BOT_QQ_IDS"))
     _add(env_data.get("NAPCAT_TOKEN"))
+    _add(env_data.get("GEMINI_API_KEY"))
+    _add(env_data.get("VERTEX_PROJECT_ID"))
+    _add(env_data.get("VERTEX_CREDENTIALS_JSON"))
+    _add(env_data.get("ONEBOT_CLIENT_DIR"))
+    _add(env_data.get("BILI_ACCOUNT_NAME"))
     _add(env_data.get("MEMORY_EMBED_API_KEY"))
     _add(env_data.get("MEMORY_EMBED_URL"))
     _add_csv(env_data.get("GROUP_WHITELIST_IDS"))

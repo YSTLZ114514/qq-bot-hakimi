@@ -23,9 +23,9 @@ const ROUTES = [
   },
   {
     id: 'tokens',
-    label: 'Token 用量',
-    title: 'Token 用量',
-    subtitle: '按群聊与私聊统计的模型消耗、趋势与明细。',
+    label: '用量与计费',
+    title: 'Token 用量与 API 计费',
+    subtitle: '实时成本统计、$300 试用金余额监控、预算控制与各群消耗明细。',
     icon: 'barChart',
     group: '运行',
   },
@@ -33,7 +33,7 @@ const ROUTES = [
     id: 'sessions',
     label: '会话',
     title: '会话',
-    subtitle: '查看 cc-connect 会话与 NapCat 原始聊天记录。',
+    subtitle: '查看 cc-connect 会话与 SnowLuma 原始聊天记录。',
     icon: 'chat',
     group: '运行',
   },
@@ -49,7 +49,7 @@ const ROUTES = [
     id: 'logs',
     label: '日志',
     title: '实时日志',
-    subtitle: '聚合 cc-connect、ws-guard 与 NapCat 的运行日志。',
+    subtitle: '聚合 cc-connect、ws-guard 与 SnowLuma 的运行日志。',
     icon: 'terminal',
     group: '运行',
   },
@@ -81,7 +81,7 @@ const ROUTES = [
     id: 'napcat',
     label: 'QQ 连接',
     title: 'QQ 连接',
-    subtitle: 'NapCat 登录、网络配置、运行监控与通讯录。',
+    subtitle: 'SnowLuma (OneBot v11) 登录状态、端口监控与通讯录。',
     icon: 'server',
     group: '配置',
   },
@@ -99,6 +99,14 @@ const ROUTES = [
     title: '长期记忆',
     subtitle: '群友画像、私聊隔离、群共享记忆与冲突裁决。',
     icon: 'brain',
+    group: '人格与记忆',
+  },
+  {
+    id: 'companion',
+    label: '陪伴与 B 站',
+    title: '主动陪伴、日记与 B 站',
+    subtitle: '定时早晚安、主动向主人分享、每日小日记、B 站足迹与群聊黑话词典。',
+    icon: 'cat',
     group: '人格与记忆',
   },
 ];
@@ -299,7 +307,7 @@ function applyGlobalStatusUI(overview) {
   const napcatLinkEl = document.getElementById('sidebar-napcat-link');
   if (napcatLinkEl) {
     napcatLinkEl.href = napcatWebuiUrl;
-    napcatLinkEl.title = `新标签打开 NapCat WebUI（${napcatWebuiUrl}）`;
+    napcatLinkEl.title = `新标签打开 OneBot 协议端管理页（${napcatWebuiUrl}）`;
   }
 
   const rows = {
@@ -308,7 +316,7 @@ function applyGlobalStatusUI(overview) {
       text: napcatState === 'online' ? '在线' : napcatState === 'warn' ? '待登录' : '离线',
       tip: napcatState === 'online'
         ? `${napcat.nickname || 'QQ'}（${napcat.user_id || napcat.qq || '--'}）已登录`
-        : napcatState === 'warn' ? 'NapCat 运行中，但 QQ 未登录' : 'NapCat 未连接',
+        : napcatState === 'warn' ? 'SnowLuma 运行中，但 QQ 未登录' : 'SnowLuma 未连接',
     },
     ws_guard: {
       state: wsState,

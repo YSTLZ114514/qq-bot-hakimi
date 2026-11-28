@@ -1,6 +1,7 @@
 import {
   apiGet,
   apiPost,
+  apiPut,
   createIcon,
   escapeHtml,
   formatDuration,
@@ -10,6 +11,22 @@ import {
   formatTokensExact,
   showToast,
 } from '../api.js';
+
+function fmtUsd(val) {
+  const n = Number(val || 0);
+  if (!Number.isFinite(n) || n <= 0) return '$0.00';
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  if (n < 1) return `$${n.toFixed(3)}`;
+  return `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtCny(val) {
+  const n = Number(val || 0);
+  if (!Number.isFinite(n) || n <= 0) return '¥0.00';
+  if (n < 0.01) return `¥${n.toFixed(4)}`;
+  if (n < 1) return `¥${n.toFixed(3)}`;
+  return `¥${n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
 
 const RANGES = [
   { id: 'today', label: '今日' },
@@ -160,6 +177,11 @@ export async function mount(container, ctx) {
   let searchQuery = '';
 
   let dashboard = null;
+  let billing = null;
+  let billingUnavailable = false;
+  let billingDrawerOpen = false;
+  let savingBilling = false;
+  let sendingReport = false;
   let selectedChatKey = String(ctx.params?.chat || '').trim();
   let chatDetail = null;
   let detailLoading = false;
@@ -174,9 +196,11 @@ export async function mount(container, ctx) {
     <div id="tok-main"></div>
     <div class="drawer-backdrop" id="tok-drawer-backdrop"></div>
     <aside class="drawer" id="tok-drawer" aria-label="会话消耗明细" aria-hidden="true"></aside>
+    <aside class="drawer" id="bill-drawer" aria-label="计费与预算设置" aria-hidden="true"></aside>
   `;
   const mainEl = container.querySelector('#tok-main');
   const drawerEl = container.querySelector('#tok-drawer');
+  const billDrawerEl = container.querySelector('#bill-drawer');
   const backdropEl = container.querySelector('#tok-drawer-backdrop');
 
   const onAvatarError = (e) => {
@@ -193,19 +217,33 @@ export async function mount(container, ctx) {
 
   function renderHeaderActions() {
     const el = ctx.setActions(`
+      <button type="button" class="btn btn-secondary" id="bill-report-btn" ${sendingReport || billingUnavailable ? 'disabled' : ''} title="立即私聊发送一份 API 账单日报给管理员 QQ">
+        ${createIcon('chat', 15)}${sendingReport ? '推送中…' : '推送账单到 QQ'}
+      </button>
+      <button type="button" class="btn btn-primary" id="bill-settings-btn" ${billingUnavailable ? 'disabled' : ''} title="配置 $300 额度、日/月预算上限、超额策略、模型单价与每日日报">
+        ${createIcon('sliders', 15)}计费与预算设置
+      </button>
       <button type="button" class="btn btn-secondary" id="tok-sync-btn" ${syncing ? 'disabled' : ''} title="从 cc-connect.log 增量同步历史轮次">
         <span class="${syncing ? 'spin' : ''}">${createIcon('download', 15)}</span>同步日志
       </button>
     `);
+    el?.querySelector('#bill-report-btn')?.addEventListener('click', () => triggerSendBillingReport());
+    el?.querySelector('#bill-settings-btn')?.addEventListener('click', () => openBillingDrawer());
     el?.querySelector('#tok-sync-btn')?.addEventListener('click', () => triggerSync());
   }
 
   async function fetchDashboard({ silent = false, loadSelectedDetail = true } = {}) {
     try {
       const qs = new URLSearchParams({ range: rangeKey, filter: chatFilter, sort: sortBy });
-      const data = await apiGet(`/api/tokens?${qs.toString()}`);
+      const bqs = new URLSearchParams({ range: rangeKey });
+      const [data, billData] = await Promise.all([
+        apiGet(`/api/tokens?${qs.toString()}`),
+        apiGet(`/api/billing?${bqs.toString()}`).catch(() => null),
+      ]);
       if (destroyed) return;
       dashboard = data;
+      billing = billData;
+      billingUnavailable = !billData;
       render();
       if (loadSelectedDetail && selectedChatKey) {
         await fetchChatDetail(selectedChatKey, { silent: true });
@@ -266,6 +304,227 @@ export async function mount(container, ctx) {
     render();
   }
 
+  function openBillingDrawer() {
+    if (!billing?.config) return;
+    selectedChatKey = '';
+    billingDrawerOpen = true;
+    renderDrawer();
+    renderBillingDrawer();
+  }
+
+  function closeBillingDrawer() {
+    billingDrawerOpen = false;
+    renderBillingDrawer();
+  }
+
+  async function triggerSendBillingReport() {
+    if (sendingReport) return;
+    sendingReport = true;
+    renderHeaderActions();
+    try {
+      await apiPost('/api/billing/send-report', { kind: 'daily' });
+      if (!destroyed) showToast('已向管理员 QQ 私聊发送实时账单日报', 'success');
+    } catch (err) {
+      if (!destroyed) showToast(`推送账单失败：${err.message}`, 'error');
+    } finally {
+      if (!destroyed) {
+        sendingReport = false;
+        renderHeaderActions();
+      }
+    }
+  }
+
+  function renderBillingDrawer() {
+    const open = Boolean(billingDrawerOpen);
+    billDrawerEl.classList.toggle('open', open);
+    backdropEl.classList.toggle('open', open || Boolean(selectedChatKey));
+    billDrawerEl.setAttribute('aria-hidden', open ? 'false' : 'true');
+    if (!open || !billing?.config) return;
+
+    const cfg = billing.config;
+    const pricing = cfg.pricing || {};
+    const modelKeys = Object.keys(pricing).filter((k) => k !== 'default');
+    const hhmm = `${String(cfg.daily_report_hour ?? 21).padStart(2, '0')}:${String(cfg.daily_report_minute ?? 0).padStart(2, '0')}`;
+
+    billDrawerEl.innerHTML = `
+      <div class="drawer-head">
+        <div>
+          <h2 class="drawer-title">计费与预算设置</h2>
+          <div class="drawer-sub">修改保存后立即热生效，无需重启机器人</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-icon" id="bill-drawer-close" title="关闭">${createIcon('x', 18)}</button>
+      </div>
+      <div class="drawer-body">
+        <form id="bill-config-form" class="stack">
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">Google Cloud 试用金与汇率</h3></div>
+            <div class="card-body stack-sm">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                <label class="form-group">
+                  <span class="text-xs text-muted">试用金总额 (USD)</span>
+                  <input class="input" type="number" step="0.01" min="0" name="credit_total_usd" value="${Number(cfg.credit_total_usd ?? 300)}" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">其他处已用抵扣 (USD)</span>
+                  <input class="input" type="number" step="0.01" min="0" name="credit_initial_spent_usd" value="${Number(cfg.credit_initial_spent_usd ?? 0)}" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">试用金到期日</span>
+                  <input class="input" type="text" name="credit_expires_at" value="${escapeHtml(cfg.credit_expires_at || '')}" placeholder="YYYY-MM-DD" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">汇率 (1 USD → CNY)</span>
+                  <input class="input" type="number" step="0.01" min="1" name="usd_to_cny" value="${Number(cfg.usd_to_cny ?? 7.25)}" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">预算上限与超额控制</h3></div>
+            <div class="card-body stack-sm">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                <label class="form-group">
+                  <span class="text-xs text-muted">每日预算上限 (USD，0=不限)</span>
+                  <input class="input" type="number" step="0.1" min="0" name="daily_budget_usd" value="${Number(cfg.daily_budget_usd ?? 0)}" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">每月预算上限 (USD，0=不限)</span>
+                  <input class="input" type="number" step="0.5" min="0" name="monthly_budget_usd" value="${Number(cfg.monthly_budget_usd ?? 0)}" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">超预算触发动作</span>
+                  <select class="select" name="over_budget_action">
+                    <option value="downgrade" ${cfg.over_budget_action === 'downgrade' ? 'selected' : ''}>自动降级省钱模型（推荐）</option>
+                    <option value="pause_group" ${cfg.over_budget_action === 'pause_group' ? 'selected' : ''}>暂停群聊（管理员私聊保留）</option>
+                    <option value="pause_all" ${cfg.over_budget_action === 'pause_all' ? 'selected' : ''}>暂停全部非管理员会话</option>
+                    <option value="warn" ${cfg.over_budget_action === 'warn' ? 'selected' : ''}>仅私聊提醒管理员</option>
+                  </select>
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">超额降级模型（≥100%）</span>
+                  <input class="input" type="text" name="downgrade_model" value="${escapeHtml(cfg.downgrade_model || 'gemini-3.8-flash')}" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">二级降智阈值 (%，0=关闭)</span>
+                  <input class="input" type="number" step="10" min="0" max="1000" name="tier2_budget_pct" value="${Number(cfg.tier2_budget_pct ?? 200)}" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">二级降智模型（≥200%）</span>
+                  <input class="input" type="text" name="tier2_downgrade_model" value="${escapeHtml(cfg.tier2_downgrade_model || 'gemini-3.5-flash-lite')}" />
+                </label>
+                <label class="form-group">
+                  <span class="text-xs text-muted">预算预警阈值 (%)</span>
+                  <input class="input" type="number" step="5" min="0" max="100" name="alert_threshold_pct" value="${Number(cfg.alert_threshold_pct ?? 80)}" />
+                </label>
+              </div>
+              <div class="text-xs text-muted">管理员私聊永远不会被暂停，随时可发 <code>/账单</code> 或 <code>/预算 0</code> 调整。</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">每日账单日报（私聊推送）</h3></div>
+            <div class="card-body stack-sm">
+              <div class="row-between">
+                <label class="row-sm" style="cursor:pointer;">
+                  <input type="checkbox" name="daily_report_enabled" ${cfg.daily_report_enabled ? 'checked' : ''} />
+                  <span class="text-sm">每天定时私聊向管理员推送花费与剩余额度</span>
+                </label>
+                <input class="input" type="time" name="daily_report_time" value="${hhmm}" style="width:120px;" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">模型单价表（USD / 百万 Token）</h3>
+              <span class="text-xs text-muted">思考 Token 按输出单价计费</span>
+            </div>
+            <div class="card-body" style="padding:8px 12px;">
+              <table class="data-table">
+                <thead>
+                  <tr><th>模型</th><th style="width:88px;">输入</th><th style="width:88px;">缓存读</th><th style="width:88px;">输出+思考</th></tr>
+                </thead>
+                <tbody>
+                  ${modelKeys.map((m) => {
+                    const p = pricing[m] || {};
+                    return `
+                      <tr data-price-model="${escapeHtml(m)}">
+                        <td class="mono text-xs">${escapeHtml(m)}</td>
+                        <td><input class="input input-sm" type="number" step="0.001" min="0" data-price-field="input" value="${Number(p.input ?? 0)}" /></td>
+                        <td><input class="input input-sm" type="number" step="0.001" min="0" data-price-field="cached_input" value="${Number(p.cached_input ?? 0)}" /></td>
+                        <td><input class="input input-sm" type="number" step="0.001" min="0" data-price-field="output" value="${Number(p.output ?? 0)}" /></td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="row" style="justify-content:flex-end;gap:10px;">
+            <button type="button" class="btn btn-secondary" id="bill-cancel-btn">取消</button>
+            <button type="submit" class="btn btn-primary" id="bill-save-btn" ${savingBilling ? 'disabled' : ''}>${savingBilling ? '保存中…' : '保存设置'}</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    billDrawerEl.querySelector('#bill-drawer-close')?.addEventListener('click', closeBillingDrawer);
+    billDrawerEl.querySelector('#bill-cancel-btn')?.addEventListener('click', closeBillingDrawer);
+    billDrawerEl.querySelector('#bill-config-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (savingBilling) return;
+      const form = e.currentTarget;
+      const fd = new FormData(form);
+      const timeStr = String(fd.get('daily_report_time') || '21:00');
+      const [hh, mm] = timeStr.split(':').map((x) => parseInt(x, 10));
+      const newPricing = {};
+      billDrawerEl.querySelectorAll('tr[data-price-model]').forEach((tr) => {
+        const m = tr.dataset.priceModel;
+        newPricing[m] = {
+          input: Number(tr.querySelector('[data-price-field="input"]')?.value || 0),
+          cached_input: Number(tr.querySelector('[data-price-field="cached_input"]')?.value || 0),
+          output: Number(tr.querySelector('[data-price-field="output"]')?.value || 0),
+        };
+      });
+      const payload = {
+        credit_total_usd: Number(fd.get('credit_total_usd') || 0),
+        credit_initial_spent_usd: Number(fd.get('credit_initial_spent_usd') || 0),
+        credit_expires_at: String(fd.get('credit_expires_at') || '').trim(),
+        usd_to_cny: Number(fd.get('usd_to_cny') || 7.25),
+        daily_budget_usd: Number(fd.get('daily_budget_usd') || 0),
+        monthly_budget_usd: Number(fd.get('monthly_budget_usd') || 0),
+        over_budget_action: String(fd.get('over_budget_action') || 'downgrade'),
+        downgrade_model: String(fd.get('downgrade_model') || 'gemini-3.8-flash').trim(),
+        tier2_budget_pct: Number(fd.get('tier2_budget_pct') ?? 200),
+        tier2_downgrade_model: String(fd.get('tier2_downgrade_model') || 'gemini-3.5-flash-lite').trim(),
+        alert_threshold_pct: Number(fd.get('alert_threshold_pct') || 80),
+        daily_report_enabled: Boolean(form.querySelector('input[name="daily_report_enabled"]')?.checked),
+        daily_report_hour: Number.isFinite(hh) ? hh : 21,
+        daily_report_minute: Number.isFinite(mm) ? mm : 0,
+        pricing: newPricing,
+      };
+      savingBilling = true;
+      renderBillingDrawer();
+      try {
+        await apiPut('/api/billing/config', payload);
+        if (destroyed) return;
+        showToast('计费与预算设置已保存并热生效', 'success');
+        billingDrawerOpen = false;
+        savingBilling = false;
+        renderBillingDrawer();
+        await fetchDashboard({ silent: true });
+      } catch (err) {
+        if (!destroyed) {
+          savingBilling = false;
+          showToast(`保存失败：${err.message}`, 'error');
+          renderBillingDrawer();
+        }
+      }
+    });
+  }
+
   async function triggerSync() {
     if (syncing) return;
     syncing = true;
@@ -303,7 +562,7 @@ export async function mount(container, ctx) {
   function renderDrawer() {
     const open = Boolean(selectedChatKey);
     drawerEl.classList.toggle('open', open);
-    backdropEl.classList.toggle('open', open);
+    backdropEl.classList.toggle('open', open || Boolean(billingDrawerOpen));
     drawerEl.setAttribute('aria-hidden', open ? 'false' : 'true');
     if (!open) return;
 
@@ -515,6 +774,108 @@ export async function mount(container, ctx) {
     const logCalls = Number(sum.log_backfill_calls || 0);
     const cacheRate = sum.cache_hit_rate != null ? Number(sum.cache_hit_rate) : null;
     const topGroup = sum.top_group || null;
+    const chatCosts = billing?.chat_costs || {};
+
+    const billingSectionHtml = (() => {
+      if (billingUnavailable) {
+        return `
+          <div class="card">
+            <div class="card-body row-between">
+              <div class="text-sm text-secondary">API 计费后端接口尚未加载（重启 WebUI 控制台后即可启用实时计费与预算管理）。</div>
+            </div>
+          </div>
+        `;
+      }
+      if (!billing) return '';
+      const rngB = billing.range || {};
+      const todB = billing.today || {};
+      const monB = billing.month || {};
+      const cr = billing.credit || {};
+      const bud = billing.budget || {};
+      const cfg = billing.config || {};
+      const models = Array.isArray(billing.by_model) ? billing.by_model : [];
+      const repTime = `${String(cfg.daily_report_hour ?? 21).padStart(2, '0')}:${String(cfg.daily_report_minute ?? 0).padStart(2, '0')}`;
+      const budBadge = bud.is_tier2
+        ? `<span class="badge badge-sm badge-danger">≥${Number(bud.tier2_budget_pct || 200)}% 降智 · ${escapeHtml(bud.tier2_downgrade_model || 'gemini-3.5-flash-lite')}</span>`
+        : bud.is_over_budget
+          ? `<span class="badge badge-sm badge-danger">已超额 · ${escapeHtml(bud.over_budget_action_label || '')}</span>`
+          : (bud.daily_budget_usd > 0 || bud.monthly_budget_usd > 0)
+            ? '<span class="badge badge-sm badge-success">预算正常</span>'
+            : '<span class="badge badge-sm">未设上限</span>';
+
+      return `
+        <section class="stack">
+          <div class="kpi-strip">
+            <div class="kpi">
+              <span class="kpi-label">API 费用 · ${escapeHtml(dashboard.range_label || '')}</span>
+              <span class="kpi-value" title="约 ${escapeHtml(fmtCny(rngB.cny))}">${escapeHtml(fmtUsd(rngB.usd))}</span>
+              <span class="kpi-sub">约 ${escapeHtml(fmtCny(rngB.cny))} · 今日 ${escapeHtml(fmtUsd(todB.usd))} · 本月 ${escapeHtml(fmtUsd(monB.usd))}</span>
+            </div>
+            <div class="kpi clickable" id="bill-kpi-credit" title="点击调整试用金与预算">
+              <span class="kpi-label"><span>试用金余额</span>${createIcon('arrowUpRight', 14)}</span>
+              <span class="kpi-value">${escapeHtml(fmtUsd(cr.remaining_usd))}</span>
+              <div class="progress-bar" style="height:5px;margin:4px 0;"><div class="progress-fill" style="width:${Math.min(100, Math.max(1, Number(cr.used_pct || 0))).toFixed(1)}%;"></div></div>
+              <span class="kpi-sub">约 ${escapeHtml(fmtCny(cr.remaining_cny))} / ${escapeHtml(fmtUsd(cr.total_usd))}${cr.days_left != null ? ` · 剩 ${cr.days_left} 天到期` : ''}</span>
+            </div>
+            <div class="kpi clickable" id="bill-kpi-budget" title="点击设置日/月预算上限与超额动作">
+              <span class="kpi-label"><span>预算控制</span>${budBadge}</span>
+              <span class="kpi-value" style="font-size:20px;">${bud.daily_budget_usd > 0
+                ? `${escapeHtml(fmtUsd(todB.usd))} <span class="kpi-unit">/ ${escapeHtml(fmtUsd(bud.daily_budget_usd))}</span>`
+                : (bud.monthly_budget_usd > 0
+                  ? `${escapeHtml(fmtUsd(monB.usd))} <span class="kpi-unit">/ ${escapeHtml(fmtUsd(bud.monthly_budget_usd))}</span>`
+                  : '未限额')}</span>
+              <span class="kpi-sub">${bud.daily_budget_usd > 0
+                ? `今日已用 ${Number(bud.daily_used_pct || 0).toFixed(1)}% · 策略：${escapeHtml(bud.over_budget_action_label || '')}`
+                : `私聊发 /预算 2 或点此设置日/月上限`}</span>
+            </div>
+            <div class="kpi clickable" id="bill-kpi-report" title="点击修改每日私聊推送时间">
+              <span class="kpi-label">每日账单日报</span>
+              <span class="kpi-value" style="font-size:22px;">${cfg.daily_report_enabled ? escapeHtml(repTime) : '已关闭'}</span>
+              <span class="kpi-sub">${cfg.daily_report_enabled
+                ? (billing.report_state?.last_daily_report_date ? `上次推送：${escapeHtml(billing.report_state.last_daily_report_date)}` : '每天自动私聊推送给管理员')
+                : '点此开启每日自动私聊汇报'}</span>
+            </div>
+          </div>
+
+          ${models.length ? `
+            <div class="card table-wrap">
+              <div class="card-header">
+                <h3 class="card-title">按模型费用明细 · ${escapeHtml(dashboard.range_label || '')}</h3>
+                <span class="text-xs text-muted">思考 Token 按输出单价计费 · 可点击右上角「计费与预算设置」自定义单价</span>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th style="text-align:right;">调用</th>
+                    <th style="text-align:right;">新输入 / 缓存 / 输出+思考</th>
+                    <th style="text-align:right;">单价 ($/1M)</th>
+                    <th style="text-align:right;">费用 (USD / CNY)</th>
+                    <th style="text-align:right;width:72px;">占比</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${models.map((m) => {
+                    const p = m.pricing || {};
+                    const billOut = Number(m.output_tokens || 0) + Number(m.thought_tokens || 0);
+                    return `
+                      <tr>
+                        <td class="mono font-semibold text-sm">${escapeHtml(m.model)}</td>
+                        <td class="tabular text-muted" style="text-align:right;">${Number(m.calls || 0).toLocaleString()}</td>
+                        <td class="mono text-xs text-secondary" style="text-align:right;">${escapeHtml(formatTokens(m.input_tokens))} / ${escapeHtml(formatTokens(m.cached_read_tokens))} / ${escapeHtml(formatTokens(billOut))}</td>
+                        <td class="mono text-xs text-muted" style="text-align:right;">$${Number(p.input ?? 0)} / $${Number(p.cached_input ?? 0)} / $${Number(p.output ?? 0)}</td>
+                        <td class="tabular font-semibold" style="text-align:right;">${escapeHtml(fmtUsd(m.usd))} <span class="text-xs text-muted">(${escapeHtml(fmtCny(m.cny))})</span></td>
+                        <td class="tabular text-muted" style="text-align:right;">${Number(m.share_pct || 0).toFixed(1)}%</td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : ''}
+        </section>
+      `;
+    })();
 
     mainEl.innerHTML = `
       <div class="stack-lg">
@@ -533,6 +894,8 @@ export async function mount(container, ctx) {
             </div>
           </div>
         </div>
+
+        ${billingSectionHtml}
 
         <section class="kpi-strip">
           <div class="kpi">
@@ -629,6 +992,7 @@ export async function mount(container, ctx) {
                   <tr>
                     <th style="min-width:220px;">会话</th>
                     <th style="min-width:170px;">消耗</th>
+                    <th style="text-align:right;">预估费用</th>
                     <th style="text-align:right;">单轮均值</th>
                     <th>调用</th>
                     <th style="text-align:right;">沉默占比</th>
@@ -639,6 +1003,7 @@ export async function mount(container, ctx) {
                 <tbody>
                   ${chats.map((c) => {
                     const silPct = Number(c.silent_share_pct || 0);
+                    const cc = chatCosts[c.session_key];
                     return `
                       <tr class="clickable ${selectedChatKey === c.session_key ? 'tok-row-active' : ''}" data-tok-select="${escapeHtml(c.session_key)}">
                         <td>
@@ -657,6 +1022,9 @@ export async function mount(container, ctx) {
                           </div>
                           ${renderStackedBar(c.reply_tokens, c.silent_tokens, c.memory_tokens, c.total_tokens)}
                         </td>
+                        <td class="tabular" style="text-align:right;white-space:nowrap;">${cc
+                          ? `<div class="font-semibold text-sm">${escapeHtml(fmtUsd(cc.usd))}</div><div class="text-xs text-muted">${escapeHtml(fmtCny(cc.cny))}</div>`
+                          : '<span class="text-muted">--</span>'}</td>
                         <td class="tabular text-secondary" style="text-align:right;">${escapeHtml(formatTokens(c.avg_tokens))}</td>
                         <td class="tabular text-sm text-secondary" style="white-space:nowrap;">${Number(c.calls || 0)} <span class="text-muted text-xs">回 ${Number(c.reply_calls || 0)} · 潜 ${Number(c.silent_calls || 0)}${Number(c.memory_calls || 0) > 0 ? ` · 记 ${Number(c.memory_calls)}` : ''}</span></td>
                         <td class="tabular ${silPct >= 75 ? 'text-amber' : 'text-secondary'}" style="text-align:right;">${silPct.toFixed(1)}%</td>
@@ -761,12 +1129,22 @@ export async function mount(container, ctx) {
       });
     });
 
+    mainEl.querySelectorAll('#bill-kpi-credit, #bill-kpi-budget, #bill-kpi-report').forEach((el) => {
+      el.addEventListener('click', () => openBillingDrawer());
+    });
+
     bindChartHover(mainEl, '#tok-main-chart-wrap', '#tok-main-chart-readout', mainTrend, '将鼠标移到柱上查看各时段消耗构成');
   }
 
-  backdropEl.addEventListener('click', closeDetail);
+  backdropEl.addEventListener('click', () => {
+    if (billingDrawerOpen) closeBillingDrawer();
+    if (selectedChatKey) closeDetail();
+  });
   const onKeyDown = (e) => {
-    if (e.key === 'Escape' && selectedChatKey && !document.querySelector('.modal-backdrop')) closeDetail();
+    if (e.key === 'Escape' && !document.querySelector('.modal-backdrop')) {
+      if (billingDrawerOpen) closeBillingDrawer();
+      else if (selectedChatKey) closeDetail();
+    }
   };
   document.addEventListener('keydown', onKeyDown);
 

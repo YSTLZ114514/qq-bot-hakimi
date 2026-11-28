@@ -400,7 +400,7 @@ export async function mount(container, ctx) {
           <div class="section-head">
             <div>
               <h2 class="section-title">服务链路</h2>
-              <p class="section-desc">QQ 消息经 NapCat → ws-guard → cc-connect 交给 ACP 智能体处理。</p>
+              <p class="section-desc">QQ 消息经 SnowLuma (OneBot v11) → ws-guard → cc-connect 交给 Gemini API 处理。</p>
             </div>
             ${checks.length ? `<button type="button" class="link-btn" id="ov-toggle-health">${showHealthDetails ? '收起体检明细' : `体检明细 · ${passedChecks}/${checks.length} 通过`} ${createIcon(showHealthDetails ? 'chevronUp' : 'chevronDown', 14)}</button>` : ''}
           </div>
@@ -418,7 +418,7 @@ export async function mount(container, ctx) {
           <div class="pipeline-grid">
             ${node({
               state: napState,
-              name: 'NapCat',
+              name: 'SnowLuma',
               stateLabel: napState === 'online' ? '在线' : napState === 'warn' ? '待登录' : '离线',
               kvs: [
                 ['账号', napcat.nickname || '--'],

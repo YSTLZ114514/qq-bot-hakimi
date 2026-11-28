@@ -3,9 +3,13 @@
 /config.toml
 /.config.toml.lock
 /docker-compose.napcat.yml
+/migrate_surfcore.py
 .build_secrets.local
+vertex-sa*.json
 *.local
 *.secret
+*.pem
+*.key
 
 # === Runtime state, logs, databases & backups ===
 /data/

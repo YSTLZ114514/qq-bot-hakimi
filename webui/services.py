@@ -2404,6 +2404,160 @@ def sync_token_usage_logs(force=False):
 
 
 # ---------------------------------------------------------------------------
+# API Billing, $300 Credit Monitor & Budget Guard
+# ---------------------------------------------------------------------------
+
+def get_billing_summary(range_key="24h"):
+    import billing
+    _, user_meta = _build_sid_to_key_map()
+    group_map = napcat_get_group_list().get("group_map", {})
+    mem_names = stores._memory_user_map()
+    return billing.get_billing_summary(
+        range_key=range_key,
+        group_map=group_map,
+        user_meta=user_meta,
+        mem_names=mem_names,
+    )
+
+
+def update_billing_config(body):
+    import billing
+    if not isinstance(body, dict):
+        raise ServiceError("请求体必须为 JSON 对象")
+    cfg = billing.save_config(body)
+    return {"config": cfg}
+
+
+def send_billing_report_now(kind="daily"):
+    import billing
+    res = billing.send_manual_report(_napcat_call_for_requests, kind=kind or "daily")
+    if not res.get("ok"):
+        errs = "; ".join(res.get("errors") or [])
+        raise ServiceError(f"发送账单日报失败：{errs or res.get('error') or 'NapCat 离线或未配置 ADMIN_QQ_IDS'}")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Proactive Companion, Daily Diary, Slang Dictionary & Bilibili Hub
+# ---------------------------------------------------------------------------
+
+def get_companion_dashboard():
+    import bili_surf
+    import companion
+    return {
+        "config": companion.load_config(),
+        "state": companion.load_state(),
+        "diaries": companion.load_diaries(),
+        "slang": companion.load_slang(),
+        "bili": bili_surf.get_bili_dashboard(),
+    }
+
+
+def update_companion_config(body):
+    import companion
+    if not isinstance(body, dict):
+        raise ServiceError("请求体必须为 JSON 对象")
+    cfg = companion.save_config(body)
+    return {"config": cfg}
+
+
+def run_companion_action(action, payload=None):
+    import bili_surf
+    import companion
+    body = payload if isinstance(payload, dict) else {}
+    act = str(action or "").strip().lower()
+    if act == "morning_greeting":
+        res = companion.send_morning_greeting(_napcat_call_for_requests, catch_up=False)
+        if not res.get("ok"):
+            raise ServiceError("早安问候发送失败（请检查 SnowLuma 连接与 ADMIN_QQ_IDS）")
+        return res
+    if act == "night_greeting":
+        res = companion.send_night_greeting(_napcat_call_for_requests)
+        if not res.get("ok"):
+            raise ServiceError("晚安问候发送失败（请检查 SnowLuma 连接与 ADMIN_QQ_IDS）")
+        return res
+    if act == "owner_share":
+        res = companion.send_owner_proactive_share(_napcat_call_for_requests)
+        if not res.get("ok"):
+            raise ServiceError("主动分享发送失败（请检查 SnowLuma 连接与 ADMIN_QQ_IDS）")
+        return res
+    if act == "write_diary":
+        res = companion.write_daily_diary(_napcat_call_for_requests)
+        if not res.get("ok"):
+            raise ServiceError(res.get("error") or "写日记失败")
+        return res
+    if act == "bili_browse":
+        return bili_surf.run_browse_session(max_picks=3)
+    if act == "bili_share":
+        cfg = companion.load_config()
+        res = bili_surf.pick_and_share_to_groups(
+            _napcat_call_for_requests,
+            min_score=int(cfg.get("bili_share_min_score", 14)),
+        )
+        if not res.get("ok"):
+            raise ServiceError(res.get("error") or "分享 B 站视频失败")
+        return res
+    if act == "bili_sync_inbox":
+        res = bili_surf.sync_bili_inbox_replies(limit=12, generate_drafts=True)
+        if not res.get("ok"):
+            raise ServiceError(res.get("error") or "同步 B 站回复失败")
+        return res
+    if act == "bili_comment_video":
+        bvid = str(body.get("bvid") or "").strip()
+        custom_text = str(body.get("text") or "").strip()
+        res = bili_surf.comment_on_video(bvid, custom_text=custom_text, manual=True)
+        if not res.get("ok"):
+            raise ServiceError(res.get("error") or "发表视频评论失败")
+        return res
+    if act == "bili_reply_inbox":
+        item_id = str(body.get("item_id") or "").strip()
+        custom_text = str(body.get("text") or "").strip()
+        res = bili_surf.reply_to_inbox_item(item_id, custom_text=custom_text, manual=True)
+        if not res.get("ok"):
+            raise ServiceError(res.get("error") or "回复 B 站评论失败")
+        return res
+    if act == "bili_auto_comment_now":
+        cfg = companion.load_config()
+        res = bili_surf.auto_comment_best_watched_video(
+            daily_cap=int(cfg.get("bili_comment_daily_max", 3)),
+            cooldown_mins=0,
+            min_score=int(cfg.get("bili_comment_min_score", 16)),
+        )
+        if not res.get("ok"):
+            raise ServiceError(res.get("error") or res.get("reason") or "未能发表视频评论")
+        return res
+    if act == "bili_auto_reply_now":
+        cfg = companion.load_config()
+        res = bili_surf.auto_reply_pending_inbox(
+            daily_cap=int(cfg.get("bili_comment_daily_max", 3)),
+            cooldown_mins=0,
+        )
+        if not res.get("ok"):
+            raise ServiceError(res.get("error") or res.get("reason") or "暂无可回复的新评论")
+        return res
+    raise ServiceError(f"未知操作：{act}")
+
+
+def add_companion_slang(body):
+    import companion
+    if not isinstance(body, dict):
+        raise ServiceError("请求体必须为 JSON 对象")
+    try:
+        entry = companion.add_slang(body.get("term", ""), body.get("meaning", ""), body.get("usage", ""))
+    except ValueError as exc:
+        raise ServiceError(str(exc))
+    return {"entry": entry, "slang": companion.load_slang()}
+
+
+def delete_companion_slang(slang_id):
+    import companion
+    ok = companion.delete_slang(slang_id)
+    if not ok:
+        raise ServiceError("词条不存在", status_code=404)
+    return {"deleted": slang_id, "slang": companion.load_slang()}
+
+
+# ---------------------------------------------------------------------------
 # Group Member Join Requests (Monitoring, Approval & Auto-Approval Policy)
 # ---------------------------------------------------------------------------
 

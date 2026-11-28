@@ -32,13 +32,125 @@ class SensitiveMemoryError(StoreError):
 
 
 _THOUGHT_OPTIONS = ["minimal", "low", "medium", "high", "xhigh"]
-_MEMORY_MODEL_OPTIONS = ["gemini-4-neon", "gemini-3-flash", "gemini-2.5-pro", "gemini-2.5-flash"]
+_MEMORY_MODEL_OPTIONS = [
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+]
+_LLM_BACKEND_OPTIONS = ["gemini_api", "agy", "auto"]
+_GEMINI_MODEL_OPTIONS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-4-neon",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+]
 
 # ---------------------------------------------------------------------------
-# Config Schema (7 groups covering every bot.env key)
+# Config Schema (8 groups covering every bot.env key)
 # ---------------------------------------------------------------------------
 
 CONFIG_SCHEMA = [
+    {
+        "group": "gemini_api",
+        "id": "gemini_api",
+        "title": "Gemini API 模型后端",
+        "desc": "直接通过 Google AI Studio / Gemini API Key 调用模型（无需 Antigravity CLI），支持主/备模型自动故障转移",
+        "fields": [
+            {
+                "key": "LLM_BACKEND",
+                "label": "模型后端模式",
+                "type": "select",
+                "options": _LLM_BACKEND_OPTIONS,
+                "default": "gemini_api",
+                "restart": "full",
+                "desc": "gemini_api = 直接使用下方 Gemini API Key；agy = 使用本地 Antigravity CLI；auto = 有 Key 优先用 API。",
+            },
+            {
+                "key": "GEMINI_API_MODE",
+                "label": "API 渠道模式",
+                "type": "select",
+                "options": ["vertex", "aistudio"],
+                "default": "vertex",
+                "restart": "full",
+                "desc": "vertex = 走 Google Cloud Vertex AI（消耗 $300 赠金，推荐使用服务账号 JSON 凭证或 ADC）；aistudio = 走 AI Studio（消耗预付款余额）。",
+            },
+            {
+                "key": "VERTEX_PROJECT_ID",
+                "label": "Vertex AI 项目 ID",
+                "type": "text",
+                "default": "",
+                "restart": "full",
+                "desc": "你的 Google Cloud 项目 ID（例如 your-gcp-project-id）。",
+            },
+            {
+                "key": "VERTEX_LOCATION",
+                "label": "Vertex AI 区域",
+                "type": "text",
+                "default": "global",
+                "restart": "full",
+                "desc": "推荐 global（与 AI Studio 同价，无 10% 区域溢价）。",
+            },
+            {
+                "key": "VERTEX_CREDENTIALS_JSON",
+                "label": "Vertex AI 服务账号 JSON 路径",
+                "type": "text",
+                "default": "",
+                "restart": "full",
+                "desc": "服务账号 JSON 密钥文件路径（例如 data/vertex-sa.json）；留空自动探测 data/vertex-sa.json 或本机 ADC。",
+            },
+            {
+                "key": "GEMINI_API_KEY",
+                "label": "Gemini API Key",
+                "type": "secret",
+                "default": "",
+                "restart": "full",
+                "desc": "在 Google AI Studio 获取的 API 密钥（AIzaSy...）。保存并重启机器人后生效。",
+            },
+            {
+                "key": "GEMINI_MODEL",
+                "label": "主对话模型",
+                "type": "text",
+                "default": "gemini-4-hydrogen",
+                "restart": "full",
+                "desc": "默认聊天使用的 Gemini 模型 ID（例如 gemini-4-hydrogen、gemini-3.8-flash）。",
+            },
+            {
+                "key": "GEMINI_FALLBACK_MODEL",
+                "label": "备用模型（自动兜底）",
+                "type": "text",
+                "default": "gemini-3.8-flash",
+                "restart": "full",
+                "desc": "主模型限流、超时或暂不可用时自动切换的备用模型 ID（留空关闭兜底）。",
+            },
+            {
+                "key": "GEMINI_API_BASE_URL",
+                "label": "Gemini API Base URL",
+                "type": "text",
+                "default": "https://generativelanguage.googleapis.com",
+                "restart": "full",
+                "desc": "官方默认 https://generativelanguage.googleapis.com，如有反代可在此替换。",
+            },
+            {
+                "key": "GEMINI_WEB_SEARCH",
+                "label": "启用 Google 联网搜索（Grounding）",
+                "type": "boolean",
+                "default": "1",
+                "restart": "full",
+                "desc": "开启(1)且联网搜索插件启用时，允许 Gemini API 调用 Google Search 核实实时信息。",
+            },
+            {
+                "key": "GEMINI_SAFETY_BLOCK_NONE",
+                "label": "放宽内容安全拦截（BLOCK_NONE）",
+                "type": "boolean",
+                "default": "1",
+                "restart": "full",
+                "desc": "开启(1)可减少群聊日常玩梗/角色扮演触发误杀拦截。",
+            },
+        ],
+    },
     {
         "group": "identity",
         "id": "identity",
@@ -720,10 +832,18 @@ CONFIG_SCHEMA = [
             },
             {
                 "key": "NAPCAT_TOKEN",
-                "label": "NapCat Access Token",
+                "label": "OneBot HTTP Access Token",
                 "type": "secret",
                 "restart": "full",
-                "desc": "NapCat 鉴权密钥。修改后需与 config.toml 同步（保存时可自动同步）。",
+                "desc": "NapCat / SnowLuma HTTP 鉴权密钥。修改后需与 config.toml 同步（保存时可自动同步）。",
+            },
+            {
+                "key": "NAPCAT_WS_TOKEN",
+                "label": "OneBot WS Access Token（可选）",
+                "type": "secret",
+                "default": "",
+                "restart": "ws-guard",
+                "desc": "当协议端（如 SnowLuma）的 WebSocket 与 HTTP 使用不同密钥时填写；留空则与上方 Token 一致。",
             },
             {
                 "key": "GUARD_LISTEN_PORT",

@@ -51,7 +51,14 @@ FAKE_TAG_RE = re.compile(
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 )
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_NO_PROXY_OPENER = None
+
+
+def _get_no_proxy_opener():
+    global _NO_PROXY_OPENER
+    if _NO_PROXY_OPENER is None:
+        _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return _NO_PROXY_OPENER
 
 _BLOCKED_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})
 _BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".localdomain")
@@ -138,7 +145,7 @@ def napcat_api_post(
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        with _get_no_proxy_opener().open(req, timeout=timeout) as resp:
             obj = json.loads(resp.read().decode("utf-8", errors="replace"))
             if not isinstance(obj, dict):
                 return False, None, "无效的 NapCat 响应格式"
@@ -198,6 +205,23 @@ def verify_dm_msg_ownership(
 # ---------------------------------------------------------------------------
 # Strict Public IP / URL Validation & Safe Redirect Download (SSRF Protection)
 # ---------------------------------------------------------------------------
+
+_TUN_FAKE_IP_NETS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("2001:2::/48"),
+)
+
+
+def _is_tun_fake_ip(addr: str) -> bool:
+    """Return True if `addr` is in RFC 2544 / RFC 5180 Fake-IP ranges used by local TUN proxies (Clash/Mihomo)."""
+    try:
+        ip = ipaddress.ip_address(str(addr or "").strip().split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return any(ip in net for net in _TUN_FAKE_IP_NETS)
+    except ValueError:
+        return False
+
 
 def _ip_obj_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
@@ -281,6 +305,9 @@ def is_safe_public_url(url: str, resolve_dns: bool = True) -> bool:
         pass
 
     if resolve_dns:
+        # Public hostnames (with a dot, already verified non-literal-IP and non-local)
+        # may resolve to Clash/Mihomo TUN Fake-IP (198.18.0.0/15, 2001:2::/48).
+        allow_fake_ip = "." in host
         try:
             infos = socket.getaddrinfo(
                 host,
@@ -291,7 +318,7 @@ def is_safe_public_url(url: str, resolve_dns: bool = True) -> bool:
                 return False
             for info in infos:
                 addr = info[4][0]
-                if not is_public_ip(addr):
+                if not is_public_ip(addr) and not (allow_fake_ip and _is_tun_fake_ip(addr)):
                     return False
         except (socket.gaierror, OSError, ValueError):
             return False

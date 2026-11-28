@@ -886,6 +886,41 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                     services.get_token_chat_detail(skey, range_key=rng, limit=limit)
                 )
 
+            # --- API Billing & Budget Guard ---
+            if method == "GET" and path == "/api/billing":
+                rng = qs.get("range", ["24h"])[0] or "24h"
+                return self._send_ok(services.get_billing_summary(range_key=rng))
+
+            if method == "PUT" and path == "/api/billing/config":
+                body = self._read_json_body()
+                return self._send_ok(services.update_billing_config(body))
+
+            if method == "POST" and path == "/api/billing/send-report":
+                body = self._read_json_body(allow_empty=True)
+                kind = str(body.get("kind") or "daily") if isinstance(body, dict) else "daily"
+                return self._send_ok(services.send_billing_report_now(kind=kind))
+
+            # --- Proactive Companion, Diary, Slang & Bilibili Hub ---
+            if method == "GET" and path == "/api/companion":
+                return self._send_ok(services.get_companion_dashboard())
+
+            if method == "PUT" and path == "/api/companion/config":
+                body = self._read_json_body()
+                return self._send_ok(services.update_companion_config(body))
+
+            if method == "POST" and path == "/api/companion/action":
+                body = self._read_json_body()
+                act = body.get("action") if isinstance(body, dict) else ""
+                return self._send_ok(services.run_companion_action(act, payload=body if isinstance(body, dict) else {}))
+
+            if method == "POST" and path == "/api/companion/slang":
+                body = self._read_json_body()
+                return self._send_ok(services.add_companion_slang(body))
+
+            if method == "DELETE" and path.startswith("/api/companion/slang/"):
+                sid = urllib.parse.unquote(path[len("/api/companion/slang/"):]).strip("/")
+                return self._send_ok(services.delete_companion_slang(sid))
+
             # --- Service Control ---
             if method == "POST" and path.startswith("/api/control/"):
                 action = urllib.parse.unquote(path[len("/api/control/"):]).strip("/")

@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import queue
+import random
 import re
 import socket
 import struct
@@ -159,6 +160,7 @@ UDP_NOTIFY_PORT = int(os.environ.get("GUARD_UDP_PORT", "3003"))
 UPSTREAM_WS_URL = os.environ.get("NAPCAT_WS_URL", "ws://127.0.0.1:3001")
 NAPCAT_HTTP_URL = os.environ.get("NAPCAT_HTTP_URL", "http://127.0.0.1:3000").rstrip("/")
 NAPCAT_TOKEN = os.environ.get("NAPCAT_TOKEN", "")
+NAPCAT_WS_TOKEN = os.environ.get("NAPCAT_WS_TOKEN", "").strip() or NAPCAT_TOKEN
 
 
 def _napcat_http_post(endpoint: str, payload: dict, timeout: float = 4.0):
@@ -252,6 +254,19 @@ def _float_env(name, default):
 
 # Hard cap on ambient (unaddressed) model wake-ups per group per rolling hour (0 = no cap)
 AMBIENT_MAX_PER_HOUR = _int_env("GUARD_AMBIENT_MAX_PER_HOUR", 20)
+# Window (secs) during which an admin who spoke in a group counts as "present/chatting", boosting liveliness
+ADMIN_PRESENCE_WINDOW_SECS = max(0.0, _float_env("ADMIN_PRESENCE_WINDOW_SECS", 600.0))
+# Group reply pacing (debounce/coalesce delay in seconds, 0 = disabled) & hard per-minute/per-hour caps across all groups
+GROUP_PACE_MIN_SECS = max(0.0, _float_env("GUARD_GROUP_PACE_MIN_SECS", 4.0))
+GROUP_PACE_MAX_SECS = max(GROUP_PACE_MIN_SECS, _float_env("GUARD_GROUP_PACE_MAX_SECS", 5.5))
+GROUP_MAX_PER_MIN = max(0, _int_env("GUARD_GROUP_MAX_PER_MIN", 8))
+GROUP_MAX_PER_HOUR = max(0, _int_env("GUARD_GROUP_MAX_PER_HOUR", 65))
+# Natural bubble splitting for replies > 20 chars (still counts as 1 LLM call & 1 rate-limit slot)
+SPLIT_REPLY_ENABLED = _env_flag("GUARD_SPLIT_ENABLED", "1")
+SPLIT_REPLY_MIN_CHARS = max(10, _int_env("GUARD_SPLIT_MIN_CHARS", 20))
+SPLIT_REPLY_MAX_PARTS = max(2, min(8, _int_env("GUARD_SPLIT_MAX_PARTS", 3)))
+SPLIT_DELAY_MIN_SECS = max(0.2, _float_env("GUARD_SPLIT_DELAY_MIN_SECS", 0.8))
+SPLIT_DELAY_MAX_SECS = max(SPLIT_DELAY_MIN_SECS, _float_env("GUARD_SPLIT_DELAY_MAX_SECS", 1.6))
 # Active conversation window & unlimited flag shared with wrapper (0 = no count cap during active convo)
 ACTIVE_CONV_WINDOW_SECS = _float_env("ACTIVE_CONV_WINDOW_SECS", 60.0)
 ACTIVE_CONV_MAX_PER_WINDOW = _int_env("ACTIVE_CONV_MAX_PER_WINDOW", 1)
@@ -274,8 +289,10 @@ _LIVE_ENV_MTIME = None
 
 
 def _maybe_reload_live_guard_flags():
-    """Hot-reload live group whitelist, ambient listen & silent notice flags when bot.env changes."""
+    """Hot-reload live group whitelist, ambient listen, pacing, rate-limit & silent notice flags when bot.env changes."""
     global AMBIENT_LISTEN_ENABLED, GROUP_WHITELIST_ENABLED, GROUP_WHITELIST_IDS, SILENT_IDLE_RESET
+    global GROUP_PACE_MIN_SECS, GROUP_PACE_MAX_SECS, GROUP_MAX_PER_MIN, GROUP_MAX_PER_HOUR
+    global SPLIT_REPLY_ENABLED, SPLIT_REPLY_MIN_CHARS, SPLIT_REPLY_MAX_PARTS
     global _LIVE_ENV_LAST_CHECK, _LIVE_ENV_MTIME
     now = time.monotonic()
     if now - _LIVE_ENV_LAST_CHECK < 1.0:
@@ -313,22 +330,214 @@ def _maybe_reload_live_guard_flags():
         if x.strip()
     }
     new_silent_idle = _to_flag("CC_SILENT_IDLE_RESET", "1")
+    try:
+        new_pace_min = max(0.0, float(str(parsed.get("GUARD_GROUP_PACE_MIN_SECS", GROUP_PACE_MIN_SECS)).strip()))
+    except ValueError:
+        new_pace_min = GROUP_PACE_MIN_SECS
+    try:
+        new_pace_max = max(new_pace_min, float(str(parsed.get("GUARD_GROUP_PACE_MAX_SECS", GROUP_PACE_MAX_SECS)).strip()))
+    except ValueError:
+        new_pace_max = max(new_pace_min, GROUP_PACE_MAX_SECS)
+    try:
+        new_max_per_min = max(0, int(float(str(parsed.get("GUARD_GROUP_MAX_PER_MIN", GROUP_MAX_PER_MIN)).strip())))
+    except ValueError:
+        new_max_per_min = GROUP_MAX_PER_MIN
+    try:
+        new_max_per_hour = max(0, int(float(str(parsed.get("GUARD_GROUP_MAX_PER_HOUR", GROUP_MAX_PER_HOUR)).strip())))
+    except ValueError:
+        new_max_per_hour = GROUP_MAX_PER_HOUR
+    new_split_enabled = _to_flag("GUARD_SPLIT_ENABLED", "1")
+    try:
+        new_split_min = max(10, int(float(str(parsed.get("GUARD_SPLIT_MIN_CHARS", SPLIT_REPLY_MIN_CHARS)).strip())))
+    except ValueError:
+        new_split_min = SPLIT_REPLY_MIN_CHARS
+    try:
+        new_split_max = max(2, min(8, int(float(str(parsed.get("GUARD_SPLIT_MAX_PARTS", SPLIT_REPLY_MAX_PARTS)).strip()))))
+    except ValueError:
+        new_split_max = SPLIT_REPLY_MAX_PARTS
     if (
         new_ambient != AMBIENT_LISTEN_ENABLED
         or new_wl_enabled != GROUP_WHITELIST_ENABLED
         or new_wl_ids != GROUP_WHITELIST_IDS
         or new_silent_idle != SILENT_IDLE_RESET
+        or new_pace_min != GROUP_PACE_MIN_SECS
+        or new_pace_max != GROUP_PACE_MAX_SECS
+        or new_max_per_min != GROUP_MAX_PER_MIN
+        or new_max_per_hour != GROUP_MAX_PER_HOUR
+        or new_split_enabled != SPLIT_REPLY_ENABLED
+        or new_split_min != SPLIT_REPLY_MIN_CHARS
+        or new_split_max != SPLIT_REPLY_MAX_PARTS
     ):
         AMBIENT_LISTEN_ENABLED = new_ambient
         GROUP_WHITELIST_ENABLED = new_wl_enabled
         GROUP_WHITELIST_IDS = new_wl_ids
         SILENT_IDLE_RESET = new_silent_idle
+        GROUP_PACE_MIN_SECS = new_pace_min
+        GROUP_PACE_MAX_SECS = new_pace_max
+        GROUP_MAX_PER_MIN = new_max_per_min
+        GROUP_MAX_PER_HOUR = new_max_per_hour
+        SPLIT_REPLY_ENABLED = new_split_enabled
+        SPLIT_REPLY_MIN_CHARS = new_split_min
+        SPLIT_REPLY_MAX_PARTS = new_split_max
         log(
             f"Hot-reloaded live flags from bot.env: "
             f"ambient_listen={AMBIENT_LISTEN_ENABLED}, "
             f"group_whitelist={GROUP_WHITELIST_ENABLED} ({len(GROUP_WHITELIST_IDS)} groups), "
-            f"silent_idle_reset={SILENT_IDLE_RESET}"
+            f"silent_idle_reset={SILENT_IDLE_RESET}, "
+            f"group_pace={GROUP_PACE_MIN_SECS:.1f}-{GROUP_PACE_MAX_SECS:.1f}s, "
+            f"group_limit={GROUP_MAX_PER_MIN}/min {GROUP_MAX_PER_HOUR}/hr, "
+            f"split={SPLIT_REPLY_ENABLED}(>{SPLIT_REPLY_MIN_CHARS}c,max={SPLIT_REPLY_MAX_PARTS})"
         )
+
+
+_SPLIT_SENT_RE = re.compile(r"(?<=[。！？!?；;…~～])\s*")
+_SPLIT_CLAUSE_RE = re.compile(r"(?<=[，,、])\s*")
+
+
+def split_text_into_bubbles(
+    text: str,
+    min_chars: int = 20,
+    max_parts: int = 4,
+) -> list[str]:
+    """Split a reply longer than `min_chars` into natural QQ chat bubbles.
+
+    Preserves URLs, code blocks, and short replies intact. Strips trailing commas
+    at split boundaries so each bubble reads naturally like real QQ typing.
+    """
+    raw = str(text or "").strip()
+    if len(raw) <= min_chars:
+        return [raw] if raw else []
+    # Never split code blocks, URLs, or structured billing reports
+    if "```" in raw or "http://" in raw or "https://" in raw or raw.startswith("📊"):
+        return [raw]
+
+    # Step 1: Split on explicit newlines first
+    units: list[str] = []
+    for para in re.split(r"\n+", raw):
+        p = para.strip()
+        if not p:
+            continue
+        # Step 2: Split sentences at strong punctuation
+        sents = [s.strip() for s in _SPLIT_SENT_RE.split(p) if s.strip()]
+        for s in sents:
+            if len(s) > min_chars:
+                # Step 3: Split long sentences at commas/clauses
+                clauses = [c.strip() for c in _SPLIT_CLAUSE_RE.split(s) if c.strip()]
+                if len(clauses) > 1:
+                    units.extend(clauses)
+                    continue
+            units.append(s)
+
+    # Clean dangling commas and stiff Chinese periods at bubble ends (keep ! ? ~ … etc.)
+    cleaned: list[str] = []
+    for u in units:
+        u2 = re.sub(r"[，,、。]+$", "", u).strip()
+        if u2:
+            cleaned.append(u2)
+    if len(cleaned) <= 1:
+        # Fallback: single long unpunctuated Chinese sentence (> min_chars + 8)
+        if len(raw) >= min_chars + 10:
+            mid = len(raw) // 2
+            # Try splitting on a space near the middle if present
+            sp = raw.find(" ", max(6, mid - 6), min(len(raw) - 6, mid + 6))
+            if sp > 0:
+                return [raw[:sp].strip(), raw[sp + 1 :].strip()]
+        return [raw]
+
+    # Step 4: Merge tiny fragments (<= 5 chars) into neighbor so no lonely "喵" bubble appears
+    merged: list[str] = []
+    for u in cleaned:
+        if merged and len(u) <= 5:
+            sep = "" if merged[-1][-1:] in "。！？!?；;…~～，,、" else "，"
+            merged[-1] = f"{merged[-1]}{sep}{u}"
+        elif merged and len(merged[-1]) <= 5:
+            sep = "" if merged[-1][-1:] in "。！？!?；;…~～，,、" else "，"
+            merged[-1] = f"{merged[-1]}{sep}{u}"
+        else:
+            merged.append(u)
+
+    # Step 5: Pack into natural bubbles targeting ~min_chars, capped at max_parts
+    if len(merged) <= 1:
+        return [raw]
+
+    # First pack short adjacent pieces if total stays <= min_chars (while still producing >= 2 bubbles)
+    packed: list[str] = []
+    for piece in merged:
+        if (
+            packed
+            and len(packed[-1]) + len(piece) + 1 <= min_chars
+            and (len(packed) > 1 or len(merged) > 2)
+        ):
+            sep = "" if packed[-1][-1:] in "。！？!?；;…~～" else "，"
+            packed[-1] = f"{packed[-1]}{sep}{piece}"
+        else:
+            packed.append(piece)
+
+    # Enforce max_parts by merging tail pieces cleanly
+    while len(packed) > max_parts:
+        tail = packed.pop()
+        sep = "" if packed[-1][-1:] in "。！？!?；;…~～" else "，"
+        packed[-1] = f"{packed[-1]}{sep}{tail}"
+
+    return packed if len(packed) >= 2 else [raw]
+
+
+def split_outbound_for_bubbles(
+    obj: dict,
+    min_chars: int = 20,
+    max_parts: int = 4,
+) -> tuple[dict, list[str]]:
+    """Split an outbound OneBot send action into (first_bubble_obj, followup_texts).
+
+    Preserves leading `reply`/`at` segments on the first bubble and skips messages
+    containing images/stickers/files/records or CQ codes.
+    """
+    if not isinstance(obj, dict):
+        return obj, []
+    params = obj.get("params")
+    if not isinstance(params, dict):
+        return obj, []
+    msg = params.get("message")
+
+    if isinstance(msg, str):
+        if "[CQ:" in msg:
+            return obj, []
+        parts = split_text_into_bubbles(msg, min_chars=min_chars, max_parts=max_parts)
+        if len(parts) <= 1:
+            return obj, []
+        new_obj = copy.deepcopy(obj)
+        new_obj["params"]["message"] = parts[0]
+        return new_obj, parts[1:]
+
+    if isinstance(msg, list):
+        prefix_segs = []
+        text_chunks = []
+        seen_text = False
+        for seg in msg:
+            if not isinstance(seg, dict):
+                return obj, []
+            st = seg.get("type")
+            if st in ("reply", "at") and not seen_text:
+                prefix_segs.append(seg)
+            elif st == "text":
+                seen_text = True
+                t = str((seg.get("data") or {}).get("text") or "")
+                if "[CQ:" in t:
+                    return obj, []
+                text_chunks.append(t)
+            else:
+                # Contains image/mface/face/record/file/etc. -> leave intact
+                return obj, []
+        full_text = "".join(text_chunks).strip()
+        parts = split_text_into_bubbles(full_text, min_chars=min_chars, max_parts=max_parts)
+        if len(parts) <= 1:
+            return obj, []
+        new_obj = copy.deepcopy(obj)
+        first_segs = list(prefix_segs) + [{"type": "text", "data": {"text": parts[0]}}]
+        new_obj["params"]["message"] = first_segs
+        return new_obj, parts[1:]
+
+    return obj, []
 
 
 # Long replies -> merged-forward chat record card (see build_forward_request)
@@ -972,7 +1181,7 @@ class AmbientGate:
             return False, "image_budget"
         return True, ""
 
-    def allow(self, chat_key: str, now: float, image_only=False, fingerprints=()) -> tuple:
+    def allow(self, chat_key: str, now: float, image_only=False, fingerprints=(), admin_present: bool = False) -> tuple:
         """Decide (and on success record) one ambient dispatch. Returns (ok, reason)."""
         counts_image = bool(
             image_only and self.image_budget and not self.in_convo(chat_key, now)
@@ -982,15 +1191,18 @@ class AmbientGate:
             if not ok:
                 return False, reason
         last = self.last_dispatch.get(chat_key, 0.0)
-        if last > 0 and (now - last) < self.current_gap(chat_key):
+        base_gap = self.current_gap(chat_key)
+        eff_gap = max(12.0, base_gap * 0.45) if (admin_present and base_gap > 0) else base_gap
+        if last > 0 and (now - last) < eff_gap:
             return False, "gap"
         bypass_hour_cap = bool(self.active_conv_unlimited and self.in_active_convo(chat_key, now))
         hist = self.dispatch_hist[chat_key]
         self._trim(hist, now, 3600.0)
-        if not bypass_hour_cap and self.max_per_hour > 0 and len(hist) >= self.max_per_hour:
+        eff_max_hour = (self.max_per_hour * 2) if (admin_present and self.max_per_hour > 0) else self.max_per_hour
+        if not bypass_hour_cap and eff_max_hour > 0 and len(hist) >= eff_max_hour:
             if now - self._cap_logged_at.get(chat_key, 0.0) > 600:
                 self._cap_logged_at[chat_key] = now
-                log(f"Ambient hourly cap reached in {chat_key} ({self.max_per_hour}/h); lurking quietly")
+                log(f"Ambient hourly cap reached in {chat_key} ({eff_max_hour}/h); lurking quietly")
             return False, "hour_cap"
         self.last_dispatch[chat_key] = now
         if not bypass_hour_cap:
@@ -1203,8 +1415,17 @@ class GuardBridge:
             active_conv_secs=ACTIVE_CONV_WINDOW_SECS,
             active_conv_unlimited=ACTIVE_CONV_UNLIMITED,
         )
+        # Track when an admin was last seen chatting in each group (boosts liveliness when present)
+        self.admin_last_seen_in_group = {}
         # Delayed release tasks
         self.release_tasks = {}
+        # Group pacing (4-5.5s debounce/coalesce) & rolling 60s/3600s hard caps + deferred batch buffer
+        self.group_dispatch_timestamps = collections.deque()
+        self.group_dispatch_hour_timestamps = collections.deque()
+        self.pending_group_paced = {}
+        self.group_pace_tasks = {}
+        self.deferred_group_msgs = collections.defaultdict(lambda: collections.deque(maxlen=25))
+        self.group_defer_tasks = {}
         # DM chats whose current turn is blocked on a permission prompt:
         # chat_key -> prompt_ts. The next message from that chat skips the gate.
         self.awaiting_permission = {}
@@ -1217,6 +1438,47 @@ class GuardBridge:
         self.last_repeat_offer = {}
         # Fire-and-forget background tasks (kept referenced until completion)
         self._bg_tasks = set()
+
+    async def _send_split_followups(
+        self,
+        chat_key: str,
+        group_id: str,
+        user_id: str,
+        is_dm: bool,
+        texts: list[str],
+    ):
+        """Send bubble #2..N sequentially with natural typing delay (0 extra LLM/quota cost)."""
+        endpoint = "/send_private_msg" if is_dm else "/send_group_msg"
+        for chunk in texts:
+            lo = max(0.2, float(SPLIT_DELAY_MIN_SECS))
+            hi = max(lo, float(SPLIT_DELAY_MAX_SECS))
+            # Slightly longer pause for longer bubbles, capped nicely
+            base_delay = lo if hi <= lo else random.uniform(lo, hi)
+            extra = min(0.8, len(chunk) * 0.025)
+            await asyncio.sleep(base_delay + extra)
+            payload = (
+                {"user_id": int(user_id), "message": chunk}
+                if is_dm and user_id.isdigit()
+                else (
+                    {"group_id": int(group_id), "message": chunk}
+                    if (not is_dm) and group_id.isdigit()
+                    else None
+                )
+            )
+            if not payload:
+                return
+            try:
+                ok, data, err = await asyncio.to_thread(
+                    _napcat_http_post, endpoint, payload, 6.0
+                )
+                if ok and isinstance(data, dict) and data.get("message_id"):
+                    self.remember_bot_msg_id(str(data["message_id"]))
+                elif not ok:
+                    log(f"Split bubble send failed ({chat_key}): {err}")
+                    return
+            except Exception as exc:
+                log(f"Split bubble send error ({chat_key}): {exc}")
+                return
 
     def _spawn_bg(self, coro):
         task = asyncio.create_task(coro)
@@ -1407,14 +1669,22 @@ class GuardBridge:
                 ack["echo"] = echo
             await self.client_ws.send_text(json.dumps(ack, ensure_ascii=False))
 
+    def is_admin_active_in_group(self, chat_key: str) -> bool:
+        if ADMIN_PRESENCE_WINDOW_SECS <= 0:
+            return False
+        ts = float(self.admin_last_seen_in_group.get(chat_key) or 0.0)
+        return ts > 0.0 and (time.time() - ts) <= ADMIN_PRESENCE_WINDOW_SECS
+
     def ambient_allow(self, chat_key: str, info) -> bool:
         """Single gate for every unaddressed (lurking) dispatch path."""
         info = info or {}
+        admin_here = self.is_admin_active_in_group(chat_key)
         ok, reason = self.ambient_gate.allow(
             chat_key,
             time.time(),
             image_only=bool(info.get("image_only")),
             fingerprints=info.get("image_fps") or (),
+            admin_present=admin_here,
         )
         if not ok and reason.startswith("image"):
             log(f"Skipped unaddressed picture in {chat_key} ({reason})")
@@ -1459,6 +1729,278 @@ class GuardBridge:
             except queue.Full:
                 log("Skipped-memory queue full; dropped message")
 
+    def _next_group_pace_delay(self) -> float:
+        lo = max(0.0, float(GROUP_PACE_MIN_SECS))
+        hi = max(lo, float(GROUP_PACE_MAX_SECS))
+        if hi <= 0.0:
+            return 0.0
+        return lo if hi <= lo else random.uniform(lo, hi)
+
+    def group_rate_status(self, chat_key: str) -> tuple[bool, float, str]:
+        """Check rolling per-minute (8/min) and per-hour (50/hr) caps across all groups.
+
+        Returns ``(allowed, wait_secs_until_next_slot, reason)``.
+        """
+        now = time.monotonic()
+        cutoff_min = now - 60.0
+        while self.group_dispatch_timestamps and self.group_dispatch_timestamps[0] < cutoff_min:
+            self.group_dispatch_timestamps.popleft()
+        cutoff_hr = now - 3600.0
+        while self.group_dispatch_hour_timestamps and self.group_dispatch_hour_timestamps[0] < cutoff_hr:
+            self.group_dispatch_hour_timestamps.popleft()
+
+        wait_secs = 0.0
+        reasons = []
+        min_lim = int(GROUP_MAX_PER_MIN)
+        hr_lim = int(GROUP_MAX_PER_HOUR)
+
+        if min_lim > 0 and len(self.group_dispatch_timestamps) >= min_lim:
+            w = 60.0 - (now - self.group_dispatch_timestamps[0])
+            wait_secs = max(wait_secs, w)
+            reasons.append(f"{min_lim}/min")
+        if hr_lim > 0 and len(self.group_dispatch_hour_timestamps) >= hr_lim:
+            w = 3600.0 - (now - self.group_dispatch_hour_timestamps[0])
+            wait_secs = max(wait_secs, w)
+            reasons.append(f"{hr_lim}/hr")
+
+        if reasons:
+            return False, max(1.0, wait_secs), " & ".join(reasons)
+        return True, 0.0, ""
+
+    def group_rate_allow(self, chat_key: str) -> bool:
+        ok, _, _ = self.group_rate_status(chat_key)
+        return ok
+
+    def group_rate_record(self):
+        now = time.monotonic()
+        cutoff_min = now - 60.0
+        while self.group_dispatch_timestamps and self.group_dispatch_timestamps[0] < cutoff_min:
+            self.group_dispatch_timestamps.popleft()
+        cutoff_hr = now - 3600.0
+        while self.group_dispatch_hour_timestamps and self.group_dispatch_hour_timestamps[0] < cutoff_hr:
+            self.group_dispatch_hour_timestamps.popleft()
+        self.group_dispatch_timestamps.append(now)
+        self.group_dispatch_hour_timestamps.append(now)
+
+    def _build_deferred_batch_raw(self, items: list) -> tuple[str, str]:
+        """Combine deferred group messages into ONE bundled OneBot v11 event for the AI."""
+        last_raw, last_role, _, _, _ = items[-1]
+        lines = []
+        any_priority = False
+        for raw_i, _, is_prio, info_i, _ in items:
+            if is_prio:
+                any_priority = True
+            info_d = info_i if isinstance(info_i, dict) else {}
+            uid = str(info_d.get("user_id") or "").strip()
+            sname = str(info_d.get("sender_name") or uid or "群友").strip()
+            txt = str(info_d.get("plain_text") or "").replace("\r", " ").replace("\n", " ").strip()
+            if not txt:
+                txt = "[图片/表情包]"
+            if len(txt) > 180:
+                txt = txt[:180] + "…"
+            who = f"{sname}({uid})" if uid and uid != sname else sname
+            tag = " [@了你]" if is_prio else ""
+            lines.append(f"- {who}{tag}: {txt}")
+
+        header = (
+            f"[限流积压汇总] 刚才限流期间共攒下 {len(lines)} 条群消息"
+            "（现已恢复会话，请一并查看并自行把握是否需要回复，不需要就只输出 NO_REPLY）："
+        )
+        bundled_text = header + "\n" + "\n".join(lines)
+        try:
+            obj = json.loads(last_raw)
+            if isinstance(obj, dict):
+                obj = dict(obj)
+                obj["message"] = [{"type": "text", "data": {"text": bundled_text}}]
+                obj["raw_message"] = bundled_text
+                role = last_role if any_priority else "autonomous"
+                return json.dumps(obj, ensure_ascii=False), role
+        except Exception:
+            pass
+        return last_raw, last_role
+
+    def _merge_deferred_into_raw(self, chat_key: str, raw: str, role: str, is_priority: bool, info: dict) -> tuple[str, str]:
+        """If `chat_key` has deferred messages waiting, merge them together with the new message."""
+        dq = self.deferred_group_msgs.get(chat_key)
+        if not dq:
+            return raw, role
+        items = list(dq)
+        dq.clear()
+        items.append((raw, role, is_priority, info, time.time()))
+        t = self.group_defer_tasks.pop(chat_key, None)
+        if t and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+        log(f"Merged {len(items) - 1} deferred msg(s) with incoming msg in {chat_key}")
+        return self._build_deferred_batch_raw(items)
+
+    def defer_group_message(
+        self,
+        chat_key: str,
+        raw: str,
+        role: str,
+        is_priority: bool,
+        info: dict,
+        wait_secs: float,
+        reason: str,
+    ):
+        """Hold rate-limited group message in per-group buffer and schedule bundled flush on next open slot."""
+        self.record_skipped(info)
+        dq = self.deferred_group_msgs[chat_key]
+        dq.append((raw, role, is_priority, info, time.time()))
+        log(
+            f"Group rate limit reached ({reason}); deferred msg in {chat_key} "
+            f"(buffered={len(dq)}, retry in ~{wait_secs:.0f}s)"
+        )
+        existing_task = self.group_defer_tasks.get(chat_key)
+        if existing_task is None or existing_task.done():
+            delay = max(1.0, float(wait_secs) + 0.5)
+            self.group_defer_tasks[chat_key] = asyncio.create_task(
+                self._run_deferred_flush(chat_key, delay)
+            )
+
+    async def _run_deferred_flush(self, chat_key: str, delay: float):
+        try:
+            await asyncio.sleep(delay)
+            while True:
+                if not self.client_ws or self.client_ws.closed:
+                    return
+                dq = self.deferred_group_msgs.get(chat_key)
+                if not dq:
+                    return
+                _maybe_reload_live_guard_flags()
+                if self.is_chat_busy(chat_key):
+                    await asyncio.sleep(3.0)
+                    continue
+                allowed, wait_secs, _ = self.group_rate_status(chat_key)
+                if not allowed:
+                    await asyncio.sleep(max(1.0, wait_secs + 0.5))
+                    continue
+
+                items = list(dq)
+                dq.clear()
+                bundled_raw, bundled_role = self._build_deferred_batch_raw(items)
+                self.group_rate_record()
+                self.mark_chat_busy(chat_key, actor_role=bundled_role)
+                log(f"Flushing {len(items)} deferred group msg(s) as 1 batch in {chat_key}")
+                try:
+                    await self.client_ws.send_text(bundled_raw)
+                except Exception:
+                    self.busy_chats.pop(chat_key, None)
+                return
+        except asyncio.CancelledError:
+            return
+        finally:
+            cur = self.group_defer_tasks.get(chat_key)
+            if cur is asyncio.current_task():
+                self.group_defer_tasks.pop(chat_key, None)
+
+    def _enqueue_group_priority(self, chat_key: str, item, info: dict | None = None):
+        pq = self.priority_queues[chat_key]
+        # Keep group priority queue compact (max 2) so spam bursts don't pile up
+        while len(pq) >= 2:
+            dropped = pq.popleft()
+            if isinstance(dropped, tuple) and len(dropped) >= 4 and isinstance(dropped[3], dict):
+                self.record_skipped(dropped[3])
+        pq.append(item)
+
+    async def schedule_group_paced_dispatch(
+        self,
+        chat_key: str,
+        raw: str,
+        role: str,
+        is_priority: bool,
+        is_soft: bool,
+        info: dict,
+    ):
+        """Delay & coalesce group messages by 4~5.5s before waking AI; defer to batch when rate-limited."""
+        allowed, wait_secs, reason = self.group_rate_status(chat_key)
+        if not allowed:
+            self.defer_group_message(chat_key, raw, role, is_priority, info, wait_secs, reason)
+            return
+
+        delay = self._next_group_pace_delay()
+        if delay <= 0.0:
+            if self.is_chat_busy(chat_key):
+                if is_priority:
+                    self._enqueue_group_priority(chat_key, (raw, role, False, info), info)
+                elif is_soft:
+                    self._enqueue_group_priority(chat_key, (raw, role, True, info), info)
+                else:
+                    prev = self.latest_ambient.get(chat_key)
+                    if prev:
+                        self.record_skipped(prev[3])
+                    self.latest_ambient[chat_key] = (raw, False, time.time(), info)
+                return
+            raw, role = self._merge_deferred_into_raw(chat_key, raw, role, is_priority, info)
+            self.group_rate_record()
+            self.mark_chat_busy(chat_key, actor_role=role)
+            await self.client_ws.send_text(raw)
+            return
+
+        existing = self.pending_group_paced.get(chat_key)
+        task = self.group_pace_tasks.get(chat_key)
+        if existing is not None and task is not None and not task.done():
+            ex_priority = bool(existing[2])
+            if ex_priority and not is_priority:
+                # Never let ambient chatter overwrite a pending @/reply/name call
+                self.record_skipped(info)
+                return
+            # Coalesce burst into the latest message (saving LLM calls!)
+            if isinstance(existing[4], dict):
+                self.record_skipped(existing[4])
+            self.pending_group_paced[chat_key] = (raw, role, is_priority, is_soft, info)
+            return
+
+        self.pending_group_paced[chat_key] = (raw, role, is_priority, is_soft, info)
+        self.group_pace_tasks[chat_key] = asyncio.create_task(
+            self._run_group_paced_dispatch(chat_key, delay)
+        )
+
+    async def _run_group_paced_dispatch(self, chat_key: str, delay: float):
+        try:
+            await asyncio.sleep(delay)
+            pending = self.pending_group_paced.pop(chat_key, None)
+            if not pending or not self.client_ws or self.client_ws.closed:
+                return
+            raw, role, is_priority, is_soft, info = pending
+            _maybe_reload_live_guard_flags()
+
+            if self.is_chat_busy(chat_key):
+                if is_priority:
+                    self._enqueue_group_priority(chat_key, (raw, role, False, info), info)
+                elif is_soft:
+                    self._enqueue_group_priority(chat_key, (raw, role, True, info), info)
+                else:
+                    prev = self.latest_ambient.get(chat_key)
+                    if prev:
+                        self.record_skipped(prev[3])
+                    self.latest_ambient[chat_key] = (raw, False, time.time(), info)
+                return
+
+            allowed, wait_secs, reason = self.group_rate_status(chat_key)
+            if not allowed:
+                self.defer_group_message(chat_key, raw, role, is_priority, info, wait_secs, reason)
+                return
+
+            if not is_priority and not is_soft:
+                if not _ambient_listen_enabled() or not self.ambient_allow(chat_key, info):
+                    self.record_skipped(info)
+                    return
+
+            raw, role = self._merge_deferred_into_raw(chat_key, raw, role, is_priority, info)
+            self.group_rate_record()
+            self.mark_chat_busy(chat_key, actor_role=role)
+            try:
+                await self.client_ws.send_text(raw)
+            except Exception:
+                self.busy_chats.pop(chat_key, None)
+        except asyncio.CancelledError:
+            return
+        finally:
+            cur = self.group_pace_tasks.get(chat_key)
+            if cur is asyncio.current_task():
+                self.group_pace_tasks.pop(chat_key, None)
+
     def schedule_chat_release(self, chat_key: str, silent: bool = False):
         prev = self.release_tasks.get(chat_key)
         if prev and not prev.done():
@@ -1486,6 +2028,11 @@ class GuardBridge:
                     await asyncio.sleep(POST_SEND_SETTLE_SECS)
                     if self.active_send_counts.get(chat_key, 0) == 0:
                         break
+                # Pace consecutive group replies by 4~5.5s so busy groups don't fire back-to-back
+                if chat_key.startswith("g:"):
+                    pace_gap = self._next_group_pace_delay()
+                    if pace_gap > 0.0:
+                        await asyncio.sleep(pace_gap)
             self.busy_chats.pop(chat_key, None)
             self.active_turn_role.pop(chat_key, None)
             self.awaiting_permission.pop(chat_key, None)
@@ -1523,6 +2070,28 @@ class GuardBridge:
                     self.record_skipped(soft_info)
                     continue
                 role = "autonomous"
+            if chat_key.startswith("g:"):
+                _maybe_reload_live_guard_flags()
+                allowed, wait_secs, reason = self.group_rate_status(chat_key)
+                if not allowed:
+                    self.defer_group_message(
+                        chat_key,
+                        raw,
+                        role,
+                        not is_soft_queued,
+                        soft_info if isinstance(soft_info, dict) else {},
+                        wait_secs,
+                        reason,
+                    )
+                    continue
+                raw, role = self._merge_deferred_into_raw(
+                    chat_key,
+                    raw,
+                    role,
+                    not is_soft_queued,
+                    soft_info if isinstance(soft_info, dict) else {},
+                )
+                self.group_rate_record()
             self.mark_chat_busy(chat_key, actor_role=role)
             try:
                 await self.client_ws.send_text(raw)
@@ -1552,6 +2121,13 @@ class GuardBridge:
                 if is_soft
                 else "autonomous"
             )
+            if chat_key.startswith("g:"):
+                allowed, wait_secs, reason = self.group_rate_status(chat_key)
+                if not allowed:
+                    self.defer_group_message(chat_key, raw, amb_role, False, info, wait_secs, reason)
+                    return
+                raw, amb_role = self._merge_deferred_into_raw(chat_key, raw, amb_role, False, info)
+                self.group_rate_record()
             self.mark_chat_busy(chat_key, actor_role=amb_role)
             try:
                 await self.client_ws.send_text(raw)
@@ -1760,12 +2336,17 @@ class GuardBridge:
                 if prev and prev[3].get("repeat_key") == chain["key"]:
                     self.latest_ambient.pop(chat_key, None)
                     self.record_skipped(prev[3])
-                # Not paced like ambient chatter: a chain is over in seconds
-                if self.is_chat_busy(chat_key):
-                    self.priority_queues[chat_key].append((raw, "autonomous"))
+                # Respect hard per-minute/per-hour rate limit even for repeat chains
+                allowed, wait_secs, reason = self.group_rate_status(chat_key)
+                if not allowed:
+                    self.defer_group_message(chat_key, raw, "autonomous", False, info, wait_secs, reason)
                     return
-                self.mark_chat_busy(chat_key, actor_role="autonomous")
-                await self.client_ws.send_text(raw)
+                if self.is_chat_busy(chat_key):
+                    self._enqueue_group_priority(chat_key, (raw, "autonomous", False, info), info)
+                    return
+                await self.schedule_group_paced_dispatch(
+                    chat_key, raw, "autonomous", True, False, info
+                )
                 return
 
             if info["ignore"]:
@@ -1776,17 +2357,25 @@ class GuardBridge:
                 return
 
             sender_role = "admin" if info["user_id"] in ADMIN_QQ_IDS else "member"
+            if sender_role == "admin":
+                self.admin_last_seen_in_group[chat_key] = time.time()
+                self.ambient_gate.on_addressed(chat_key)
 
             if info["priority"] or info["soft_call"]:
                 # Someone is talking to the bot: lurking back-off no longer applies
                 self.ambient_gate.on_addressed(chat_key)
 
             if info["priority"]:
-                if self.is_chat_busy(chat_key):
-                    self.priority_queues[chat_key].append((raw, sender_role))
+                allowed, wait_secs, reason = self.group_rate_status(chat_key)
+                if not allowed:
+                    self.defer_group_message(chat_key, raw, sender_role, True, info, wait_secs, reason)
                     return
-                self.mark_chat_busy(chat_key, actor_role=sender_role)
-                await self.client_ws.send_text(raw)
+                if self.is_chat_busy(chat_key):
+                    self._enqueue_group_priority(chat_key, (raw, sender_role, False, info), info)
+                    return
+                await self.schedule_group_paced_dispatch(
+                    chat_key, raw, sender_role, True, False, info
+                )
                 return
 
             # Ambient or soft-call group message
@@ -1794,9 +2383,22 @@ class GuardBridge:
                 self.record_skipped(info)
                 return
 
+            allowed, wait_secs, reason = self.group_rate_status(chat_key)
+            if not allowed:
+                self.defer_group_message(
+                    chat_key,
+                    raw,
+                    sender_role if info["soft_call"] else "autonomous",
+                    bool(info["soft_call"]),
+                    info,
+                    wait_secs,
+                    reason,
+                )
+                return
+
             if self.is_chat_busy(chat_key):
                 if info["soft_call"]:
-                    self.priority_queues[chat_key].append((raw, sender_role, True, info))
+                    self._enqueue_group_priority(chat_key, (raw, sender_role, True, info), info)
                 else:
                     # Keep only the latest ambient message per busy group; the one
                     # it replaces will never be dispatched, so record that one now
@@ -1810,10 +2412,14 @@ class GuardBridge:
                 self.record_skipped(info)
                 return
 
-            self.mark_chat_busy(
-                chat_key, actor_role=sender_role if info["soft_call"] else "autonomous"
+            await self.schedule_group_paced_dispatch(
+                chat_key,
+                raw,
+                sender_role if info["soft_call"] else "autonomous",
+                False,
+                bool(info["soft_call"]),
+                info,
             )
-            await self.client_ws.send_text(raw)
             return
 
         await self.client_ws.send_text(raw)
@@ -1968,6 +2574,7 @@ class GuardBridge:
             if _plugin_enabled("long_msg_forward")
             else None
         )
+        split_followups: list[str] = []
         if fwd is not None:
             if echo is not None:
                 if len(self.forward_fallbacks) > 50:
@@ -1981,10 +2588,41 @@ class GuardBridge:
                 f"-> {fwd['action']} with {len(nodes)} node(s) (echo={echo})"
             )
             raw = json.dumps(fwd, ensure_ascii=False)
+        elif (
+            SPLIT_REPLY_ENABLED
+            and action in SEND_ACTIONS
+            and send_chat_key
+            and not was_repeat_follow
+            and not is_permission_prompt(obj.get("params") or {})
+        ):
+            first_obj, followups = split_outbound_for_bubbles(
+                obj,
+                min_chars=SPLIT_REPLY_MIN_CHARS,
+                max_parts=SPLIT_REPLY_MAX_PARTS,
+            )
+            if followups:
+                obj = first_obj
+                raw = json.dumps(obj, ensure_ascii=False)
+                split_followups = followups
+                log(
+                    f"Split outbound reply into {1 + len(followups)} bubbles "
+                    f"in {send_chat_key} (1 turn / 1 quota)"
+                )
 
         if self.upstream_ws and not self.upstream_ws.closed:
             try:
                 await self.upstream_ws.send_text(raw)
+                if split_followups:
+                    uid_for_split = send_chat_key[3:] if outbound_is_dm else ""
+                    self._spawn_bg(
+                        self._send_split_followups(
+                            send_chat_key,
+                            outbound_gid,
+                            uid_for_split,
+                            outbound_is_dm,
+                            split_followups,
+                        )
+                    )
             except BaseException:
                 self._cleanup_send_echo(echo)
                 if echo is not None:
@@ -2009,7 +2647,7 @@ class GuardBridge:
 
         try:
             uws = await asyncio.wait_for(
-                ws_client_connect(UPSTREAM_WS_URL, token=NAPCAT_TOKEN), timeout=15.0
+                ws_client_connect(UPSTREAM_WS_URL, token=NAPCAT_WS_TOKEN), timeout=15.0
             )
         except Exception as e:
             log(f"Failed to connect upstream NapCat WS ({UPSTREAM_WS_URL}): {e}")
@@ -2031,6 +2669,16 @@ class GuardBridge:
             if t and not t.done():
                 t.cancel()
         self.release_tasks.clear()
+        for t in self.group_pace_tasks.values():
+            if t and not t.done():
+                t.cancel()
+        self.group_pace_tasks.clear()
+        self.pending_group_paced.clear()
+        for t in self.group_defer_tasks.values():
+            if t and not t.done():
+                t.cancel()
+        self.group_defer_tasks.clear()
+        self.deferred_group_msgs.clear()
         self.busy_chats.clear()
         self.active_turn_role.clear()
         self.awaiting_permission.clear()
@@ -2237,6 +2885,84 @@ async def _group_request_sync_loop(bridge: GuardBridge):
         return
 
 
+async def _billing_scheduler_loop():
+    """Periodically check API budget threshold alerts and scheduled daily billing report."""
+    try:
+        import billing as _billing_mod
+    except Exception:
+        return
+    try:
+        await asyncio.sleep(20.0)
+        while True:
+            try:
+                res = await asyncio.to_thread(
+                    _billing_mod.check_and_run_scheduled_tasks,
+                    _napcat_http_post,
+                )
+                acts = res.get("actions") if isinstance(res, dict) else None
+                if acts:
+                    log(f"Billing scheduler executed: {', '.join(acts)}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log(f"Billing scheduler error: {exc}")
+            await asyncio.sleep(60.0)
+    except asyncio.CancelledError:
+        return
+
+
+async def _bili_surf_loop():
+    """Periodically run read-only Bilibili browsing and optional scheduled group sharing."""
+    try:
+        import bili_surf as _bili_mod
+    except Exception:
+        return
+    try:
+        await asyncio.sleep(45.0)
+        while True:
+            try:
+                res = await asyncio.to_thread(
+                    _bili_mod.check_and_run_scheduled_tasks,
+                    _napcat_http_post,
+                )
+                acts = res.get("actions") if isinstance(res, dict) else None
+                if acts:
+                    log(f"Bili surf scheduler executed: {', '.join(acts)}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log(f"Bili surf scheduler error: {exc}")
+            await asyncio.sleep(120.0)
+    except asyncio.CancelledError:
+        return
+
+
+async def _companion_loop():
+    """Periodically run morning/night greetings, proactive owner sharing, and nightly diary."""
+    try:
+        import companion as _comp_mod
+    except Exception:
+        return
+    try:
+        await asyncio.sleep(35.0)
+        while True:
+            try:
+                res = await asyncio.to_thread(
+                    _comp_mod.check_and_run_scheduled_tasks,
+                    _napcat_http_post,
+                )
+                acts = res.get("actions") if isinstance(res, dict) else None
+                if acts:
+                    log(f"Companion scheduler executed: {', '.join(acts)}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log(f"Companion scheduler error: {exc}")
+            await asyncio.sleep(60.0)
+    except asyncio.CancelledError:
+        return
+
+
 async def async_main():
     bridge = GuardBridge()
     loop = asyncio.get_running_loop()
@@ -2256,6 +2982,9 @@ async def async_main():
         asyncio.create_task(_memory_idle_flush_loop()),
         asyncio.create_task(_memory_sleep_loop()),
         asyncio.create_task(_group_request_sync_loop(bridge)),
+        asyncio.create_task(_billing_scheduler_loop()),
+        asyncio.create_task(_bili_surf_loop()),
+        asyncio.create_task(_companion_loop()),
     ]
     try:
         async with server:

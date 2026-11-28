@@ -102,10 +102,16 @@ class TestWrapperActiveConvUnlimited(unittest.TestCase):
             napcat_file = os.path.join(tmp, "napcat.json")
             udp_file = os.path.join(tmp, "udp.jsonl")
             agent_log = os.path.join(tmp, "prompts.jsonl")
-            agent = os.path.join(tmp, "fake-agy")
-            with open(agent, "w", encoding="utf-8") as f:
+            agent_py = os.path.join(tmp, "fake-agy.py")
+            with open(agent_py, "w", encoding="utf-8") as f:
                 f.write(FAKE_REPLY_AGENT)
-            os.chmod(agent, 0o755)
+            if os.name == "nt":
+                agent = os.path.join(tmp, "fake-agy.cmd")
+                with open(agent, "w", encoding="utf-8") as f:
+                    f.write(f'@echo off\r\n"{sys.executable}" "{agent_py}" %*\r\n')
+            else:
+                agent = agent_py
+                os.chmod(agent, 0o755)
             work = os.path.join(tmp, "work")
             os.makedirs(work)
             shutil.copy(os.path.join(PROJECT_DIR, "workspace", "GEMINI.md"), os.path.join(work, "GEMINI.md"))
@@ -130,9 +136,14 @@ class TestWrapperActiveConvUnlimited(unittest.TestCase):
                     f,
                 )
             open(os.path.join(tmp, "empty.env"), "w").close()
-            env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+            env = {
+                k: os.environ[k]
+                for k in ("PATH", "HOME", "LANG", "TMPDIR", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP")
+                if k in os.environ
+            }
             env.update({
                 "BOT_ENV_FILE": os.path.join(tmp, "empty.env"),
+                "LLM_BACKEND": "agy",
                 "AGY_BIN": agent,
                 "FAKE_AGENT_LOG": agent_log,
                 "AGY_WORK_DIR": work,

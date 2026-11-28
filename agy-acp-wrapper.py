@@ -61,6 +61,7 @@ import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
 import chat_history  # noqa: E402
 from file_lock import atomic_replace  # noqa: E402
+import gemini_api_client  # noqa: E402
 import onebot_common  # noqa: E402
 import prompt_diet  # noqa: E402
 import qq_actions  # noqa: E402
@@ -274,10 +275,77 @@ UPSTREAM_ERROR_RE = re.compile(
 CJK_CHAR_RE = re.compile(r"[一-鿿]")
 
 
+_GEMINI_ERR_PREFIXES = ("[Gemini API 错误]", "[Gemini API 内部异常]")
+
+
 def is_upstream_error_text(text):
-    """Raw upstream errors are English-only; a Chinese answer that starts by
-    quoting an error name (e.g. explaining RESOURCE_EXHAUSTED) is a real reply."""
-    return bool(text) and bool(UPSTREAM_ERROR_RE.match(text)) and not CJK_CHAR_RE.search(text)
+    """Detect raw upstream errors (both English ACP errors and Gemini API backend error tags)."""
+    if not text:
+        return False
+    s = text.strip()
+    if any(s.startswith(p) for p in _GEMINI_ERR_PREFIXES):
+        return True
+    return bool(UPSTREAM_ERROR_RE.match(s)) and not CJK_CHAR_RE.search(s)
+
+
+_API_ERR_ALERT_FILE = os.path.join(_SCRIPT_DIR, "data", "last_api_error_alert.json")
+_API_ERR_ALERT_COOLDOWN_SECS = 1800.0  # At most 1 Admin DM alert per 30 mins per error category
+
+
+def _notify_admin_api_error_once(err_text, group_id=""):
+    """Silently notify Admin QQ in DM (rate-limited to once per 30 mins) instead of spamming groups."""
+    if not ADMIN_QQ_IDS:
+        return
+    snippet = str(err_text or "").strip().replace("\r", " ")
+    if "Spend cap breached" in snippet:
+        err_key = "spend_cap_403"
+        friendly = (
+            "🚨 Google Cloud Vertex AI 触发了【支出上限（Spend cap breached, HTTP 403）】！\n"
+            "• 群聊已自动静默（绝不刷屏）。\n"
+            "• 请打开 Google Cloud 控制台 → Vertex AI / 结算 → 提高或取消项目的支出上限（Spend Cap），恢复后机器人会自动继续工作。"
+        )
+    elif "HTTP 429" in snippet or "RESOURCE_EXHAUSTED" in snippet:
+        err_key = "quota_429"
+        friendly = (
+            "⚠️ Gemini API 触发了限流/配额耗尽（HTTP 429），群聊已自动静默不刷屏。\n"
+            f"详情：{snippet[:240]}"
+        )
+    elif "Network error" in snippet or "timed out" in snippet or "HTTP 408" in snippet:
+        err_key = "network_err"
+        friendly = (
+            "⚠️ Gemini API 网络连接失败/超时（请检查本机 VPN 代理端口 127.0.0.1:7897 是否运行），群聊已自动静默不刷屏。\n"
+            f"详情：{snippet[:240]}"
+        )
+    else:
+        err_key = "other_api_err"
+        friendly = (
+            "⚠️ Gemini API 返回异常，群聊已自动静默不刷屏。\n"
+            f"详情：{snippet[:260]}"
+        )
+
+    now = time.time()
+    try:
+        state = {}
+        if os.path.isfile(_API_ERR_ALERT_FILE):
+            with open(_API_ERR_ALERT_FILE, "r", encoding="utf-8") as fh:
+                raw_st = json.load(fh)
+            if isinstance(raw_st, dict):
+                state = raw_st
+        last_ts = float(state.get(err_key) or 0.0)
+        if now - last_ts < _API_ERR_ALERT_COOLDOWN_SECS:
+            return
+        state[err_key] = now
+        os.makedirs(os.path.dirname(_API_ERR_ALERT_FILE), exist_ok=True)
+        bot_env.atomic_write_text(_API_ERR_ALERT_FILE, json.dumps(state, ensure_ascii=False))
+    except Exception:
+        pass
+
+    for adm in ADMIN_QQ_IDS:
+        if str(adm).isdigit():
+            try:
+                napcat_post("/send_private_msg", {"user_id": int(adm), "message": friendly}, timeout=5.0)
+            except Exception:
+                pass
 
 
 # What a group / ordinary DM gets instead (lurking turns just stay silent)
@@ -311,7 +379,7 @@ IMAGE_REF_RE = re.compile(
 )
 CC_IMG_NAME_RE = re.compile(r"^img_\d+_\d+\.[a-zA-Z0-9]+$")
 IMAGE_CUE_RE = re.compile(
-    r"(?:图|表情|截图|截屏|照片|相片|上面|楼上|这张|那张|这图|那图|看看|识图|认一下|翻译|什么梗|啥梗|啥意思|什么意思|评价|咋样|怎么样|画的|p的|谁啊|这是谁|这是什么|这啥|好看吗|像谁)",
+    r"(?:图|表情|截图|截屏|照片|相片|上面|楼上|这张|那张|这图|那图|看看|看到|看见|看清|看得到|能看|看得见|看得清|识图|认一下|翻译|什么梗|啥梗|啥意思|什么意思|评价|咋样|怎么样|画的|p的|谁啊|这是谁|这是什么|这啥|好看吗|像谁)",
     re.IGNORECASE,
 )
 
@@ -396,7 +464,7 @@ def is_safe_remote_image_url(url, resolve_dns=True):
     return onebot_common.is_safe_public_url(url, resolve_dns=resolve_dns)
 
 
-def download_remote_image_bytes(url, timeout=4.0):
+def download_remote_image_bytes(url, timeout=8.0):
     """Download an image/sticker from a public QQ CDN URL with strict SSRF & size caps."""
     if not is_safe_remote_image_url(url, resolve_dns=True):
         return None
@@ -854,6 +922,11 @@ def render_segments(segments, member_map, msg_index, local_chat_key=""):
     return re.sub(r"\s+", " ", "".join(parts)).strip()
 
 
+ADMIN_PRESENCE_WINDOW_SECS = max(
+    0.0, float(os.environ.get("ADMIN_PRESENCE_WINDOW_SECS", "600") or "600")
+)
+
+
 def inspect_latest_sender_message(
     messages, sender_id, msg_index, messages_by_id=None, member_map=None, group_id_str=""
 ):
@@ -976,6 +1049,17 @@ def inspect_latest_sender_message(
             meta["recent_group_image_sender"] = pname
         if p_uid == sender_id and age <= 60 and not meta["recent_sender_images"]:
             meta["recent_sender_images"] = p_imgs
+
+    # Detect whether an admin has been actively chatting in this group recently
+    meta["admin_recently_active"] = False
+    if ADMIN_PRESENCE_WINDOW_SECS > 0 and ADMIN_QQ_IDS:
+        for m_item in reversed(messages):
+            muid = str(m_item.get("user_id", "")).strip()
+            if muid in ADMIN_QQ_IDS:
+                mts = m_item.get("time")
+                if not isinstance(mts, (int, float)) or mts <= 0 or (now - mts) <= ADMIN_PRESENCE_WINDOW_SECS:
+                    meta["admin_recently_active"] = True
+                break
 
     return meta
 
@@ -1304,6 +1388,9 @@ def sanitize_casual_reply(text):
                 cur = TRAILING_UNCLOSED_PAREN_RE.sub("", cur).rstrip()
             if orig.strip() and not cur.strip():
                 continue
+            # Never leak stiff Chinese periods "。" in casual QQ chat (strip trailing, replace mid-line with space)
+            cur = re.sub(r"。+(?=\s|$)", "", cur)
+            cur = re.sub(r"。+", " ", cur).rstrip()
             line = cur
         out.append(line)
     return "\n".join(out).strip()
@@ -1648,12 +1735,19 @@ def main():
 
     if not PRIVILEGED_SESSION:
         prepare_chat_sandbox()
+    use_gemini_api = gemini_api_client.should_use_gemini_api()
+    if use_gemini_api:
+        child_cmd = [sys.executable, os.path.join(_SCRIPT_DIR, "gemini_acp_backend.py")]
+    else:
+        child_cmd = [AGY_BIN, "acp"] + sys.argv[1:]
+
     sys.stderr.write(
-        f"[agy-wrapper] session={CC_SESSION_KEY or '?'} privileged={PRIVILEGED_SESSION} cwd={SESSION_CWD}\n"
+        f"[agy-wrapper] backend={'gemini_api' if use_gemini_api else 'agy'} "
+        f"session={CC_SESSION_KEY or '?'} privileged={PRIVILEGED_SESSION} cwd={SESSION_CWD}\n"
     )
 
     child = subprocess.Popen(
-        [AGY_BIN, "acp"] + sys.argv[1:],
+        child_cmd,
         cwd=SESSION_CWD,
         env=bot_env.build_subprocess_env(),
         stdin=subprocess.PIPE,
@@ -1787,8 +1881,40 @@ def main():
             last_ts = last_bot_spoke_ts.get(group_id, 0.0)
         return last_ts > 0 and (now - last_ts) < ACTIVE_CONV_WINDOW_SECS
 
-    def can_ambient_bubble(group_id, in_convo=False):
+    admin_group_last_seen = {}
+
+    def is_admin_recently_active(group_id, meta_flag=False):
+        if ADMIN_PRESENCE_WINDOW_SECS <= 0:
+            return False
+        if meta_flag:
+            return True
         now = time.time()
+        with state_lock:
+            ts = float(admin_group_last_seen.get(group_id) or 0.0)
+        return ts > 0.0 and (now - ts) <= ADMIN_PRESENCE_WINDOW_SECS
+
+    def can_ambient_bubble(group_id, in_convo=False, admin_active=False):
+        now = time.time()
+        eff_conv_gap = (
+            max(10.0, ACTIVE_CONV_MIN_GAP_SECS * 0.5)
+            if admin_active
+            else ACTIVE_CONV_MIN_GAP_SECS
+        )
+        eff_conv_max = (
+            ACTIVE_CONV_MAX_PER_WINDOW * 2
+            if (admin_active and ACTIVE_CONV_MAX_PER_WINDOW > 0)
+            else ACTIVE_CONV_MAX_PER_WINDOW
+        )
+        eff_min_gap = (
+            max(25.0, AMBIENT_MIN_GAP_SECS * 0.35)
+            if admin_active
+            else AMBIENT_MIN_GAP_SECS
+        )
+        eff_max_win = (
+            AMBIENT_MAX_PER_WINDOW * 2
+            if (admin_active and AMBIENT_MAX_PER_WINDOW > 0)
+            else AMBIENT_MAX_PER_WINDOW
+        )
         with state_lock:
             hist = [
                 t for t in ambient_reply_times.get(group_id, [])
@@ -1797,14 +1923,14 @@ def main():
             ambient_reply_times[group_id] = hist
             if in_convo:
                 # Allow brief follow-up right after bot spoke, but prevent rapid chains
-                if hist and (now - hist[-1]) < ACTIVE_CONV_MIN_GAP_SECS:
+                if hist and (now - hist[-1]) < eff_conv_gap:
                     return False
-                if ACTIVE_CONV_MAX_PER_WINDOW > 0 and len(hist) >= ACTIVE_CONV_MAX_PER_WINDOW:
+                if eff_conv_max > 0 and len(hist) >= eff_conv_max:
                     return False
                 return True
-            if hist and (now - hist[-1]) < AMBIENT_MIN_GAP_SECS:
+            if hist and (now - hist[-1]) < eff_min_gap:
                 return False
-            if AMBIENT_MAX_PER_WINDOW > 0 and len(hist) >= AMBIENT_MAX_PER_WINDOW:
+            if eff_max_win > 0 and len(hist) >= eff_max_win:
                 return False
             return True
 
@@ -2107,8 +2233,21 @@ def main():
             and repeat_chain.is_offer(repeat_run)
         )
 
+        if is_qq_group and is_admin:
+            with state_lock:
+                admin_group_last_seen[chat_id] = time.time()
+        admin_active_in_group = bool(
+            is_qq_group
+            and (
+                is_admin
+                or is_admin_recently_active(chat_id, bool(meta.get("admin_recently_active")))
+            )
+        )
+
+        is_deferred_batch = bool(is_qq_group and "[限流积压汇总]" in (clean_body or ""))
+
         # Ambient group chat fast silent filters (zero latency, zero token waste)
-        if is_qq_group and not directly_addressed and not repeat_offer:
+        if is_qq_group and not directly_addressed and not repeat_offer and not is_deferred_batch:
             if not ambient_on and not soft_calling:
                 notify_guard_done(True, chat_id, sender_id, silent=True)
                 return True, msg, None, None
@@ -2118,11 +2257,14 @@ def main():
             if (
                 not soft_calling
                 and not has_current_images
+                and not (is_admin and len(clean_body.strip()) >= 3)
                 and is_low_signal_ambient_body(clean_body)
             ):
                 notify_guard_done(True, chat_id, sender_id, silent=True)
                 return True, msg, None, None
-            if not soft_calling and not can_ambient_bubble(chat_id, in_convo=in_recent_convo):
+            if not soft_calling and not can_ambient_bubble(
+                chat_id, in_convo=in_recent_convo, admin_active=admin_active_in_group
+            ):
                 notify_guard_done(True, chat_id, sender_id, silent=True)
                 return True, msg, None, None
 
@@ -2211,7 +2353,7 @@ def main():
                             break
                         if not vision_sticker and item.get("kind") == "商城表情包":
                             continue
-                        raw_bytes = download_remote_image_bytes(item.get("url", ""), timeout=4.0)
+                        raw_bytes = download_remote_image_bytes(item.get("url", ""), timeout=8.0)
                         if not raw_bytes:
                             continue
                         blk, info = encode_image_bytes_for_acp(raw_bytes, max_dim=img_dim)
@@ -2231,7 +2373,7 @@ def main():
                             break
                         if not vision_sticker and item.get("kind") == "商城表情包":
                             continue
-                        raw_bytes = download_remote_image_bytes(item.get("url", ""), timeout=4.0)
+                        raw_bytes = download_remote_image_bytes(item.get("url", ""), timeout=8.0)
                         if not raw_bytes:
                             continue
                         blk, info = encode_image_bytes_for_acp(raw_bytes, max_dim=img_dim)
@@ -2266,7 +2408,7 @@ def main():
                             break
                         if not vision_sticker and item.get("kind") == "商城表情包":
                             continue
-                        raw_bytes = download_remote_image_bytes(item.get("url", ""), timeout=4.0)
+                        raw_bytes = download_remote_image_bytes(item.get("url", ""), timeout=8.0)
                         if not raw_bytes:
                             continue
                         blk, info = encode_image_bytes_for_acp(raw_bytes, max_dim=img_dim)
@@ -2327,18 +2469,25 @@ def main():
             if text:
                 prompt_items.append((key if lean else None, text))
 
-        buffer_ambient = bool(is_qq_group and not directly_addressed)
+        buffer_ambient = bool(is_qq_group and (is_deferred_batch or not directly_addressed))
         if is_qq_group:
-            if directly_addressed:
+            if is_deferred_batch:
+                mode_label = "限流汇总"
+            elif directly_addressed:
                 mode_label = "管理员点名" if is_admin else "点名"
             elif repeat_offer:
                 mode_label = "复读"
             elif soft_calling:
                 mode_label = "软呼"
             elif in_recent_convo:
-                mode_label = "续聊"
+                mode_label = "续聊·主人在场" if admin_active_in_group else "续聊"
             else:
-                mode_label = "潜水"
+                if is_admin:
+                    mode_label = "潜水·主人发言"
+                elif admin_active_in_group:
+                    mode_label = "潜水·主人在场"
+                else:
+                    mode_label = "潜水"
             scene = f"群聊·{mode_label}"
         else:
             mode_label = ""
@@ -2514,7 +2663,7 @@ def main():
         if not is_task and style_on:
             if bot_plugins.get_setting("style_hygiene", "inject_style_reminder", True):
                 add_section(
-                    "[回复风格: 温柔得体、会接梗的猫娘群友。措辞干净有礼貌，不说脏字粗口，不怼人不阴阳；出现梗时优先顺着对方往下说：接受对方的设定再往前推一步（接龙、续剧情、照着句式续一句、假装给你东西就假装收下），别急着拆梗、点评、纠正或唱反调；顺不下去再轻轻调侃，点到为止；没梗就正常聊。长短和句式每次都不一样，多数几个字到十几个字；别写“前半句，后半句”那种两截对称的句子；开头直接说内容，别先垫语气词；逗号多用空格代替，句尾不加句号。被夸、被撒娇、被摸头时可以害羞一下（话变短、用省略号、偶尔结巴一次），平时从容，别演过头；不自称“本猫”，“喵”偶尔才用；纯文字，不写动作神态，句尾不加括号；认真提问就认真答（不受字数限制），涉及时效或不确定的先联网查，查不到直说]",
+                    "[回复风格: 保持 GEMINI.md 中的 Dekozako（哈基米猫娘 / Gemini 血脉）人设。全程第一人称（自称 Dekozako 或我，不用“她”）；性格自然随性、轻度傲娇、嘴硬心软，像熟人在 QQ 里随口打字聊天一样，不刻意大呼小叫、不演戏；**绝对禁止使用中文句号「。」**，句末要么不加标点，要么用感叹号、问号、波浪号或省略号；普通闲聊简洁短句不超过 70 字，一般整条回复只在句尾自然带 1 个“喵”（不连打“喵喵喵”，绝不写“喵。”）；不用任何 Unicode emoji 和 Markdown 格式；不写括号动作/旁白；严禁“你说得对，我认”“不是…是…”“这不叫…这叫…”等 AI 味句式；自然随口接话，不端着说教]",
                     "style",
                 )
             if bot_plugins.get_setting("style_hygiene", "inject_motif_guard", True):
@@ -2532,12 +2681,23 @@ def main():
 
         if is_qq_group:
             mode_tag, mode_body = "", ""
-            if directly_addressed:
+            if is_deferred_batch:
+                mode_tag = "群聊触发状态"
+                mode_body = (
+                    "刚才因群聊频率限制，系统把限流期间的群消息攒到一起现在统一发给你。"
+                    "请快速扫一遍这一批消息，自行把握有没有值得回复的内容：有想回的挑重点简短回一句即可（不需要逐条回答）；"
+                    "如果话题已经过去、没什么意思、或者你不想搭理，就直接严格只输出 NO_REPLY。"
+                )
+            elif directly_addressed:
                 mode_tag = "群聊触发状态"
                 if is_admin:
-                    mode_body = "管理员明确在叫你（@你 / 回复你 / 点名你），请自然回应，不要输出 NO_REPLY"
+                    mode_body = "主人在群里 @了你 / 回复了你 / 叫了你的名字。一般自然回应一句即可；但如果只是随口提及、无意义刷屏或你此刻不想接话，也可以只输出 NO_REPLY。"
                 else:
-                    mode_body = "当前发言 @了你 / 回复了你 / 叫了你的名字。认真提问就认真答，抛梗就顺着往下接，搭话就得体地回一句，被夸被撩可以害羞一下。只有顺嘴带过你名字其实在跟别人聊、刷屏 @、恶意挑衅或反复套话时，才严格只输出 NO_REPLY。"
+                    mode_body = (
+                        "当前群友 @了你 / 回复了你 / 叫了你的名字。注意：**即使被 @ 也绝不是必须回复**，你有完全自主权决定回不回。"
+                        "只有真正有意思、认真提问、或你想搭理对方时才简短回复；"
+                        "如果觉得无聊、敷衍、刷屏 @、反复骚扰、嘴臭挑衅、单纯艾特着玩、或你纯粹不想理这个人，就直接严格只输出 NO_REPLY（不想再看到此人可输出 [[IGNORE:对方QQ号 mins=60 reason=\"原因\"]]，同样不会打扰群聊）。"
+                    )
             elif repeat_offer:
                 repeat_fact = (
                     f"群里已经连着 {repeat_run['count']} 条在复读“{neutralize_fake_tags(repeat_run['text'])}”"
@@ -2558,10 +2718,18 @@ def main():
                 mode_body = "对方提到了猫系相关词但没 @你。结合近期群聊上下文判断：像是在喊你、说你，就得体地回一句；明显在聊真猫或在跟别人说话，就严格只输出 NO_REPLY。"
             elif in_recent_convo:
                 mode_tag = "群聊监听状态"
-                mode_body = "你刚才在这个群里说过话。群友在接你的话、接你的梗或追问你（含用表情包接），可以顺着接着聊，但不用每句都接：话说到头了、对方只是在收尾、群友自己聊别的或开始抬杠，就严格只输出 NO_REPLY，把最后一句留给别人很正常。"
+                if admin_active_in_group:
+                    mode_body = "你刚才在这个群里说过话，而且主人现在也在群里在线聊天，你心情不错、更愿意多搭两句。有人接你的话、接梗、或主人在聊相关话题时，可以自然顺着聊下去；话说到头了或大家转去别的话题再输出 NO_REPLY。"
+                else:
+                    mode_body = "你刚才在这个群里说过话。群友在接你的话、接你的梗或追问你（含用表情包接），可以顺着接着聊，但不用每句都接：话说到头了、对方只是在收尾、群友自己聊别的或开始抬杠，就严格只输出 NO_REPLY，把最后一句留给别人很正常。"
             else:
                 mode_tag = "群聊监听状态"
-                mode_body = "这是群友的自由聊天，并未 @你。看到能接的梗就顺着往下接一句短的：好玩的梗、离谱发言、立 flag、抽象的图或表情包、群友在接龙或演剧本，或者有人公开问了问题没人答（群里有人复读时系统会另外提示你，平时不要自己复读别人的话）。没什么想说的，或者是没有笑点的正常互聊、纯晒单、聊配置/额度/价格的流水账、吵架和雷区话题，只输出 NO_REPLY（不加标点或解释）。"
+                if is_admin:
+                    mode_body = "主人正在群里发消息（虽然没 @你）。看到主人在线聊天，你心情明显更好、发言欲望比平时高很多：只要主人说的话能顺手接一句、捧个场、吐槽一下或自然互动，就冒泡回一句短的；只有实在插不上嘴的纯刷屏或转述才输出 NO_REPLY。"
+                elif admin_active_in_group:
+                    mode_body = "虽然没 @你，但主人现在也在这个群里在线聊天，你心情比较活跃、发言欲望比平时更高。看到主人在参与的话题、能接的话头、好玩的梗、离谱发言或有趣的图，可以更积极自然地冒泡插一句短的；实在无聊、流水账或吵架雷区再输出 NO_REPLY。"
+                else:
+                    mode_body = "这是群友的自由聊天，并未 @你（主人当前未在本群活跃，请保持低频省流）。绝大多数普通互聊、纯晒单、流水账、吵架和雷区话题直接只输出 NO_REPLY；只有碰到特别好玩的梗、离谱发言或有人公开问问题没人答时才偶尔冒泡插一句短的。"
             if mode_body:
                 add_section(
                     f"[{mode_tag}·{mode_label}: {mode_body}]" if lean else f"[{mode_tag}: {mode_body}]",
@@ -2992,14 +3160,16 @@ def main():
                             # prompt diet uncommitted so the next turn re-sends it
                             turn["upstream_error"] = True
                         if not PRIVILEGED_SESSION and is_upstream_error_text(text):
-                            # Never forward raw upstream errors to a group / ordinary DM;
-                            # the admin's own DM still sees them for debugging.
+                            # Never forward raw upstream errors to a group / ordinary DM,
+                            # and stay completely silent in groups (no error spam!) while
+                            # sending at most 1 throttled DM alert to the admin.
                             sys.stderr.write(
                                 "[agy-wrapper] suppressed upstream error text: "
-                                + text[:160].replace("\n", " ")
+                                + text[:180].replace("\n", " ")
                                 + "\n"
                             )
-                            text = "" if turn["buffer_ambient"] else UPSTREAM_ERROR_REPLY
+                            _notify_admin_api_error_once(text, group_id=turn.get("group_id") or "")
+                            text = "" if (turn["is_group"] or turn["buffer_ambient"]) else UPSTREAM_ERROR_REPLY
                         elif text:
                             casual_post_on = bool(
                                 bot_plugins.is_enabled("style_hygiene")
@@ -3533,7 +3703,7 @@ def main():
                 child.stdin.close()
         except Exception:
             pass
-        if os.name == "nt" and AGY_BIN.lower().endswith((".cmd", ".bat")):
+        if not use_gemini_api and os.name == "nt" and AGY_BIN.lower().endswith((".cmd", ".bat")):
             try:
                 if child.poll() is None:
                     subprocess.run(

@@ -247,10 +247,16 @@ class TestWrapperEndToEnd(unittest.TestCase):
         self.udp_seen = 0
         self.set_messages([])
 
-        agent = os.path.join(self.tmp, "fake-agy")
-        with open(agent, "w") as f:
+        agent_py = os.path.join(self.tmp, "fake-agy.py")
+        with open(agent_py, "w", encoding="utf-8") as f:
             f.write(FAKE_AGENT)
-        os.chmod(agent, 0o755)
+        if os.name == "nt":
+            agent = os.path.join(self.tmp, "fake-agy.cmd")
+            with open(agent, "w", encoding="utf-8") as f:
+                f.write(f'@echo off\r\n"{sys.executable}" "{agent_py}" %*\r\n')
+        else:
+            agent = agent_py
+            os.chmod(agent, 0o755)
         work = os.path.join(self.tmp, "work")
         os.makedirs(work)
         shutil.copy(os.path.join(PROJECT_DIR, "workspace", "GEMINI.md"), os.path.join(work, "GEMINI.md"))
@@ -262,9 +268,14 @@ class TestWrapperEndToEnd(unittest.TestCase):
                     "soft_call_wakeup", "multimodal_vision", "web_search")}}, f)
         open(os.path.join(self.tmp, "empty.env"), "w").close()
         self.agent_log = os.path.join(self.tmp, "prompts.jsonl")
-        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+        env = {
+            k: os.environ[k]
+            for k in ("PATH", "HOME", "LANG", "TMPDIR", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP")
+            if k in os.environ
+        }
         env.update({
             "BOT_ENV_FILE": os.path.join(self.tmp, "empty.env"),
+            "LLM_BACKEND": "agy",
             "AGY_BIN": agent,
             "FAKE_AGENT_LOG": self.agent_log,
             "AGY_WORK_DIR": work,

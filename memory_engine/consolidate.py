@@ -396,6 +396,55 @@ def call_agy_json(
     cwd = _resolve_runtime_extractor_cwd()
 
     try:
+        import gemini_api_client as _gemini_api_client
+    except Exception:
+        _gemini_api_client = None  # type: ignore[assignment]
+
+    if _gemini_api_client is not None and _gemini_api_client.should_use_gemini_api():
+        parsed_api, meta_api = _gemini_api_client.generate_json(
+            prompt=str(prompt),
+            json_schema=json_schema,
+            model=resolved_model,
+            effort=resolved_effort,
+            timeout=float(timeout) if timeout and float(timeout) > 0 else 90.0,
+        )
+        if _token_usage is not None and isinstance(meta_api.get("usage"), dict) and meta_api["usage"]:
+            try:
+                meta = usage_meta if isinstance(usage_meta, dict) else {}
+                _token_usage.record_usage(
+                    usage=meta_api["usage"],
+                    session_key=str(meta.get("session_key") or ""),
+                    chat_key=str(meta.get("chat_key") or ""),
+                    is_group=meta.get("is_group"),
+                    group_id=str(meta.get("group_id") or ""),
+                    dm_user_id=str(meta.get("dm_user_id") or ""),
+                    sender_id=str(meta.get("sender_id") or ""),
+                    sender_name=str(meta.get("sender_name") or ""),
+                    source=str(meta.get("source") or "memory_extract"),
+                    model=str(meta_api.get("model") or resolved_model),
+                    thought_level=resolved_effort,
+                    duration_ms=int(meta_api.get("duration_ms") or 0),
+                )
+            except Exception:
+                pass
+        if parsed_api is None:
+            err_detail = {
+                "error": "gemini_api_failed",
+                "status_code": meta_api.get("status_code"),
+                "model": meta_api.get("model") or resolved_model,
+                "effort": resolved_effort,
+                "stderr_tail": _trim_err_tail(str(meta_api.get("error") or "")),
+            }
+            _set_last_agy_error(err_detail)
+            print(
+                f"[memory_engine.consolidate] gemini_api failed model={err_detail['model']} "
+                f"err={err_detail['stderr_tail']!r}",
+                file=sys.stderr,
+            )
+            return None
+        return parsed_api
+
+    try:
         timeout_val = float(timeout)
         if timeout_val <= 0:
             timeout_val = 90.0

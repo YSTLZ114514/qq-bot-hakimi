@@ -1,6 +1,17 @@
-# QQ 机器人「哈基米」（NapCat + cc-connect + Antigravity ACP）
+# QQ 机器人「哈基米」（OneBot v11 + cc-connect + Gemini / Vertex AI & Antigravity ACP）
 
-> 基于 **NapCatQQ（OneBot v11）+ cc-connect（本地补丁版）+ Antigravity CLI（ACP）** 的高拟真 QQ 群聊与个人助手机器人，内置 SQLite v2 分层长期记忆、模块化插件热重载、细粒度 QQ 动作权限、双层沙箱隔离与本地可视化 Web 控制台，支持 **macOS（Apple Silicon / Intel）** 与 **Windows 10/11**。
+> 基于 **OneBot v11（NapCatQQ / SnowLuma）+ cc-connect（本地补丁版）+ Vertex AI / Gemini API 直连（同时兼容 Antigravity CLI ACP）** 的高拟真 QQ 群聊与个人陪伴机器人，内置 SQLite v2 分层长期记忆、20 个可热重载模块化插件、实时 API 计费与预算守卫、主动陪伴与每日日记、B 站只读逛站与足迹查询、细粒度 QQ 动作权限、双层沙箱隔离与本地可视化 Web 控制台，支持 **Windows 10/11** 与 **macOS**。
+>
+> *致谢：本项目基于上游 [hlulu123/qq-bot-hakimi](https://github.com/hlulu123/qq-bot-hakimi) 深度二次开发与功能增强。*
+
+## 核心增强亮点
+
+- **双模型后端 & 群聊/私聊分流路由**：原生支持 **Google Cloud Vertex AI（ADC / 服务账号 JSON）** 与 **Google AI Studio API Key** 零依赖直连（自动走本地代理、失败静默防群刷屏、自动主备切换与 429 冷却），支持群聊使用低成本高速模型（如 `gemini-3.8-flash`）而管理员私聊优先使用旗舰模型（如 `gemini-4-hydrogen`）。
+- **API 实时计费与二级预算守卫**：精确核算输入 / 缓存命中 / 输出与思考 Token 费用（支持 USD / CNY / JPY 与 GCP 300 美元试用金追踪），超预算自动分级降级或暂停群聊，管理员私聊支持 0 Token `/账单`、`/预算` 指令与每晚日报。
+- **高拟真群聊节流与气泡分段**：内置 4–5.5s 消息合批防刷屏、每分钟/每小时滚动限流与积压汇总、长回复自然拆气泡发送（最多 3 条）、管理员在线发言意愿加权、以及中文句号硬过滤与自然对话收尾。
+- **主动陪伴、每日日记与群聊黑话词典**：全新 WebUI「陪伴与 B 站」面板，支持定时早晚安问候（含 3 小时补发宽限）、主动向主人分享/惦记（含勿扰时段与每日上限）、每晚心情小日记、以及 0 额外开销按需注入的群聊黑话词典。
+- **B 站摸鱼、视频解析与评论足迹追踪**：纯国内直连，支持群聊 BV/`b23.tv` 自动解析、低成本定时逛 B 站记笔记、收到的 B 站评论同步与草稿、可选开启（默认关闭、严格每日上限与冷却）的主动视频评论/网友回复，所有已发评论永久记录精确 `#reply` 楼层直达链接并支持 `/查评论` 与 WebUI 一键查询。
+- **20 个热重载模块化插件**：在原有 15 项核心插件基础上新增 `ai_ignore_user`（AI 自主冷落骚扰者）、`hakimi_memes`（表情包支持）、`billing_guard`（计费预算守卫）、`bili_surf`（B 站只读摸鱼）、`owner_companion`（主动陪伴/日记/黑话）。
 
 ## Web 控制台实机预览
 
@@ -106,7 +117,10 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版，端口只绑 127.0.0.1：30
 | `token_usage.py` | Token 用量统计与分析模块 |
 | `bot_permissions.py` | 机器人细粒度能力权限策略引擎（`data/bot_permissions.json`，支持热重载、身份分级与按群独立覆写） |
 | `bot_plugins.py` | 模块化插件管理器与热重载引擎（`data/bot_plugins.json`），自动发现 `plugins/*.py`，支持 Token 预算估算、沙盒指令动态精简与自定义扩展钩子 |
-| `plugins/` | 内置 15 个非核心可选功能插件与后续扩展模板（`_template.py.example`、`README.md`） |
+| `plugins/` | 内置 20 个非核心可选功能插件与后续扩展模板（`_template.py.example`、`README.md`） |
+| `gemini_api_client.py` & `gemini_acp_backend.py` | 纯标准库 Vertex AI / Gemini API 直连客户端、自动代理探测与 ACP 协议适配器 |
+| `billing.py` | API 实时计费核算、GCP 赠金追踪、预算守卫与管理员账单日报引擎 |
+| `companion.py` & `bili_surf.py` | 主动早晚安/分享/日记/群黑话陪伴引擎与 B 站只读摸鱼/视频解析/回复草稿模块 |
 | `qq_actions.py` | QQ 动作指令解析、NapCat HTTP 执行器（撤回/@人/发图/戳一戳/贴表情/群管）与 ws-guard 出站 CQ 硬拦截器 |
 | `config.toml.example` | `cc-connect` 主配置模板（运行向导生成本地 `config.toml`，启动时自动校验与 `bot.env` 一致） |
 | `docker-compose.napcat.yml.example` | NapCat 容器编排模板（端口默认仅绑定 `127.0.0.1`） |
@@ -129,7 +143,7 @@ QQ ⇄ NapCat（Docker 容器或 Windows 原生版，端口只绑 127.0.0.1：30
 
 ### 插件化管理与 Token 省流（热生效）
 
-在本地 Web UI（`http://127.0.0.1:8765` →「插件管理」）中可按需开关全部 **15 项内置非核心功能插件**以及后续放入 `plugins/` 目录的自定义扩展插件，状态保存在 `data/bot_plugins.json`，修改保存后由 `agy-acp-wrapper.py`、`onebot-ws-guard.py`、`qq_actions.py`、`user_memory.py` 与 `chat_history.py` 自动热重载（≤0.8 秒生效），并同步精简 `chat-sandbox/GEMINI.md`（不修改 `workspace/GEMINI.md` 原稿）：
+在本地 Web UI（`http://127.0.0.1:8765` →「插件管理」）中可按需开关全部 **20 项内置非核心功能插件**以及后续放入 `plugins/` 目录的自定义扩展插件，状态保存在 `data/bot_plugins.json`，修改保存后由 `agy-acp-wrapper.py`、`onebot-ws-guard.py`、`qq_actions.py`、`user_memory.py` 与 `chat_history.py` 自动热重载（≤0.8 秒生效），并同步精简 `chat-sandbox/GEMINI.md`（不修改 `workspace/GEMINI.md` 原稿）：
 
 - **四大分类**：群聊触发与互动（主动潜水冒泡 / 模糊昵称唤醒 / 跟风复读 / QQ 互动与群管动作）、记忆与历史检索（长期记忆检索注入 / 跨会话对话续接 / 后台记忆自动提炼 / 夜间记忆整理 Sleep / 聊天记录自助翻查）、多模态与联网能力（图片与表情包视觉理解 / 只读联网搜索）、提示词与体验增强（每轮风格强化与口癖防重 / 扩展群聊上下文窗口 / 人设少样本对话示例 / 长回复合并转发卡片）。
 - **一键场景预设**：内置「极简省流模式」「日常省流均衡」「活跃群聊均衡」「全功能完整模式」，可直观查看单轮提示词、沙盒指令与后台模型调用的预计 Token 节省量。

@@ -11,11 +11,11 @@
 - **高拟真群聊节流与气泡分段**：内置 4–5.5s 消息合批防刷屏、每分钟/每小时滚动限流与积压汇总、长回复自然拆气泡发送（最多 3 条）、管理员在线发言意愿加权、以及中文句号硬过滤与自然对话收尾。
 - **主动陪伴、每日日记与群聊黑话词典**：全新 WebUI「陪伴与 B 站」面板，支持定时早晚安问候（含 3 小时补发宽限）、主动向主人分享/惦记（含勿扰时段与每日上限）、每晚心情小日记、以及 0 额外开销按需注入的群聊黑话词典。
 - **B 站摸鱼、视频解析与评论足迹追踪**：纯国内直连，支持群聊 BV/`b23.tv` 自动解析、低成本定时逛 B 站记笔记、收到的 B 站评论同步与草稿、可选开启（默认关闭、严格每日上限与冷却）的主动视频评论/网友回复，所有已发评论永久记录精确 `#reply` 楼层直达链接并支持 `/查评论` 与 WebUI 一键查询。
-- **20 个热重载模块化插件**：在原有 15 项核心插件基础上新增 `ai_ignore_user`（AI 自主冷落骚扰者）、`hakimi_memes`（表情包支持）、`billing_guard`（计费预算守卫）、`bili_surf`（B 站只读摸鱼）、`owner_companion`（主动陪伴/日记/黑话）。
+- **20 个热重载模块化插件**：在原有 15 项核心插件基础上新增 `ai_ignore_user`（AI 自主冷落骚扰者）、`hakimi_memes`（表情包支持）、`billing_guard`（计费预算守卫）、`bili_surf`（B 站摸鱼/视频解析/评论足迹）、`owner_companion`（主动陪伴/日记/黑话）。
 
 ## Web 控制台实机预览
 
-内置本地可视化控制台（纯 Python 标准库，仅监听 `127.0.0.1:8765`），支持一站式管理运行状态、插件省流、权限沙盒、Token 统计、长期记忆与人设编辑（点击图片可查看大图）：
+内置本地可视化控制台（纯 Python 标准库，仅监听 `127.0.0.1:8765`），支持一站式管理运行状态、插件省流、权限沙盒、Token 与 API 实时计费、长期记忆、主动陪伴与 B 站足迹及人设编辑（*注：下方 6 张图暂沿用上游界面参考图，本分支实际已包含 20 项插件、API 实时计费与「陪伴与 B 站」新页面，点击可查看大图*）：
 
 <table>
   <tr>
@@ -58,29 +58,28 @@
 
 ## 快速开始
 
-### 方式一：直接下载一键懒人包（推荐）
+### 方式一：从本仓库源码部署（推荐）
 
-前往本仓库的 **[Releases](https://github.com/hlulu123/qq-bot-hakimi/releases)** 页面下载对应平台压缩包（已内置打好补丁的 `cc-connect` 二进制与双击一键安装向导）：
-
-- **macOS（Apple Silicon + Intel 通用版）**：`QQ机器人-哈基米-macOS-通用版.dmg` 或 `.zip`
-  - 详细部署说明见 [installer/macos/部署指南-macOS.md](./installer/macos/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-macOS.md)
-- **Windows 10 / 11（x64 懒人包）**：`QQ机器人-哈基米-Windows-x64懒人包.zip`
-  - 详细部署说明见 [installer/windows/部署指南-Windows.md](./installer/windows/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-Windows.md)
-
-### 方式二：从源码部署
-
-1. 安装依赖环境：Python 3.9+、Antigravity CLI (`agy`)、Docker / OrbStack（或 Windows 原生 NapCat），以及 Go 1.22+（用于编译补丁版 `cc-connect`）。
-2. 按下方「构建与升级 cc-connect」将 `patches/cc-connect-local.patch` 应用到上游 `cc-connect`（基于 commit `8f442161`）并编译到 `.tools/cc-connect`（Windows 为 `.tools/cc-connect.exe`）。
-3. 运行配置向导自动生成 `bot.env`、`config.toml` 与 `docker-compose.napcat.yml`（也可参考根目录的 `*.example` 模板手动配置）：
+1. 克隆本仓库并安装基础环境（Python 3.9+、OneBot v11 协议端如 NapCat / SnowLuma；支持 **Vertex AI / Gemini API 直连**，无需强制安装 `agy`）：
+   ```bash
+   git clone https://github.com/YSTLZ114514/qq-bot-hakimi.git
+   cd qq-bot-hakimi
+   ```
+2. 按下方「构建与升级 cc-connect」将 `patches/cc-connect-local.patch` 应用到上游 `cc-connect`（基于 commit `8f442161`）并编译到 `.tools/cc-connect`（Windows 为 `.tools/cc-connect.exe`），或直接前往本仓库 **[Releases](https://github.com/YSTLZ114514/qq-bot-hakimi/releases)**（打包发布后可用）获取预编译懒人包。
+3. 运行配置向导自动生成 `bot.env` 与 `config.toml`（也可复制 `bot.env.example` / `config.toml.example` 手动配置；Windows 用户可直接双击 `0-登录Google云凭证(ADC).bat` 或 `0-输入Gemini_API_Key.bat`）：
    ```bash
    python3 setup_wizard.py
    ```
-4. 启动 NapCat 并扫码登录，随后启动机器人与 Web 控制台：
+4. 启动 OneBot v11 协议端（NapCat / SnowLuma）并扫码登录，随后启动机器人与 Web 控制台（Windows 可直接双击 `一键启动全部.bat`）：
    ```bash
-   python3 bot_runner.py napcat up
    python3 bot_runner.py start-bg
    python3 bot_runner.py webui open
    ```
+
+### 方式二：打包 / 下载一键懒人包
+
+- 可前往本仓库 **[Releases](https://github.com/YSTLZ114514/qq-bot-hakimi/releases)** 页面下载（如尚未上传预编译包，可在本地运行 `python3 build_packages.py` 一键生成脱敏后的 macOS / Windows 懒人包）。
+- 详细部署说明见 [installer/windows/部署指南-Windows.md](./installer/windows/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-Windows.md) 与 [installer/macos/部署指南-macOS.md](./installer/macos/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-macOS.md)。
 
 ## 系统架构
 

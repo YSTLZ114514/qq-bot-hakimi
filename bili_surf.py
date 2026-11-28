@@ -680,20 +680,37 @@ def format_bili_summary_for_admin() -> str:
 
 
 def build_bili_memory_prompt_section() -> str:
-    """Compact Bilibili identity + recent watched videos for on-demand prompt injection."""
+    """Compact Bilibili identity, recent watched videos & posted comments for on-demand prompt injection."""
     acct = load_bili_account()
     mem = load_memory()
     items = mem.get("items") or []
     dyns = mem.get("dynamics") or []
+    sent = [x for x in load_sent_comments(limit=12) if x.get("ok")]
+    inbox_items = (load_inbox_replies().get("items") or [])[:3]
     lines = [
-        f"[你的 B 站记忆（真实经历，按需自然聊起，绝不提“插件/记忆库”）]",
+        "[你的 B 站记忆（真实经历，按需自然聊起，绝不提“插件/记忆库”；若对方问起你在哪评论了或回复了谁，直接如实说出标题、评论内容和直达链接，绝不编造）]",
         f"你的 B 站号叫「{acct['name']}」（UID {acct['mid']}，https://space.bilibili.com/{acct['mid']}），那就是你本人。",
     ]
+    if sent:
+        lines.append("你最近在 B 站主动发过的评论与回复（带精确楼层链接）：")
+        for s in sent[:6]:
+            who = f"回复 @{s['target_user']} · " if s.get("target_user") else ""
+            lines.append(
+                f"- {s.get('at', '')} [{s.get('kind', '评论')}] {who}《{s.get('title', '')[:40]}》："
+                f"「{s.get('content', '')[:80]}」｜直达链接：{s.get('url', '')}"
+            )
     if items:
         lines.append("最近逛 B 站看过的视频：")
         for it in items[:5]:
             lines.append(
                 f"- {it.get('watched_at', '')[:10]} [{it.get('bvid', '')}] {it.get('title', '')[:50]}：{it.get('note', '')[:80]}"
+            )
+    if inbox_items:
+        lines.append("最近在 B 站收到的网友回复：")
+        for r in inbox_items:
+            st = "已回复" if r.get("replied_at") else "待回复"
+            lines.append(
+                f"- {r.get('at', '')} @{r.get('from_name', '')} 在《{r.get('title', '')[:30] or '动态'}》说「{r.get('content', '')[:55]}」（{st}）"
             )
     if dyns:
         d0 = dyns[0]

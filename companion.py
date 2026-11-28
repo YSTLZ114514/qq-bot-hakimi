@@ -110,7 +110,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "bili_comment_daily_max": 3,
     "bili_comment_cooldown_mins": 60,
     "bili_comment_min_score": 16,
-    "bili_comment_notify_dm": True,
+    "bili_comment_notify_dm": False,
 }
 
 # Conversation closure patterns (ported from SurfCore conversation-closure.js)
@@ -697,7 +697,7 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
             r = bili_surf.auto_reply_pending_inbox(daily_cap=cap, cooldown_mins=max(15, cd_mins // 2))
             if r.get("ok"):
                 actions.append("bili_auto_reply")
-                if cfg.get("bili_comment_notify_dm", True):
+                if cfg.get("bili_comment_notify_dm", False):
                     _send_admin_dm(
                         napcat_call,
                         f"💬 我在 B 站回复了 @{r.get('target_user', '网友')}（《{r.get('title', '')[:28]}》）：\n"
@@ -711,7 +711,7 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
             )
             if r.get("ok"):
                 actions.append("bili_auto_comment")
-                if cfg.get("bili_comment_notify_dm", True):
+                if cfg.get("bili_comment_notify_dm", False):
                     _send_admin_dm(
                         napcat_call,
                         f"📝 我在 B 站视频《{r.get('title', '')[:30]}》下发了条评论：\n"

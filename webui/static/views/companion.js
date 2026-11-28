@@ -311,8 +311,8 @@ export async function mount(container, ctx) {
                 <input class="input" type="number" min="10" max="360" name="bili_comment_cooldown_mins" value="${Number(cfg.bili_comment_cooldown_mins ?? 60)}" />
               </label>
               <label class="form-group">
-                <span class="row-sm text-sm"><input type="checkbox" name="bili_comment_notify_dm" ${cfg.bili_comment_notify_dm !== false ? 'checked' : ''} /> 发完私聊汇报主人链接</span>
-                <span class="text-xs text-muted mt-4">实时告诉你评了哪条视频</span>
+                <span class="row-sm text-sm"><input type="checkbox" name="bili_comment_notify_dm" ${cfg.bili_comment_notify_dm ? 'checked' : ''} /> 发完私聊汇报主人链接</span>
+                <span class="text-xs text-muted mt-4">默认关闭防话痨，主动问起也会如实告诉你</span>
               </label>
               <div>
                 <button type="submit" class="btn btn-primary btn-sm" ${saving ? 'disabled' : ''}>${saving ? '保存中…' : '保存 B 站设置'}</button>

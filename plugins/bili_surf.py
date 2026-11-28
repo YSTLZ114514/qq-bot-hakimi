@@ -35,7 +35,7 @@ _CMD_BROWSE_RE = re.compile(r"^[/!！]?(?:逛b站|去逛b站|刷b站)\s*$", re.I
 _CMD_STATUS_RE = re.compile(r"^[/!！]?(?:b站|b站记忆|b站状态)\s*$", re.IGNORECASE)
 _CMD_SHARE_RE = re.compile(r"^[/!！]?(?:分享b站|b站分享)\s*$", re.IGNORECASE)
 _BILI_TOPIC_RE = re.compile(
-    r"(?:b站|bilibili|哔哩哔哩|小破站|b23\.tv|\bBV[0-9A-Za-z]{10}\b|刷视频|看视频|动态|up主)",
+    r"(?:b站|bilibili|哔哩哔哩|小破站|b23\.tv|\bBV[0-9A-Za-z]{10}\b|刷视频|看视频|动态|up主|评论|留言|足迹|回复了谁|回过谁)",
     re.IGNORECASE,
 )
 

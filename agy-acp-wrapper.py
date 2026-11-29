@@ -1393,6 +1393,18 @@ def sanitize_casual_reply(text):
             cur = re.sub(r"。+", " ", cur).rstrip()
             line = cur
         out.append(line)
+    # For short casual replies (no code blocks / URLs), collapse >2 lines down to at most 2 lines
+    non_empty = [ln for ln in out if ln.strip()]
+    if (
+        len(non_empty) > 2
+        and "```" not in text
+        and "http://" not in text
+        and "https://" not in text
+        and len("\n".join(non_empty)) <= 160
+    ):
+        first = non_empty[0]
+        rest = " ".join(x.strip() for x in non_empty[1:] if x.strip())
+        return f"{first}\n{rest}".strip()
     return "\n".join(out).strip()
 
 
@@ -2663,7 +2675,7 @@ def main():
         if not is_task and style_on:
             if bot_plugins.get_setting("style_hygiene", "inject_style_reminder", True):
                 add_section(
-                    "[回复风格: 保持 GEMINI.md 中的 Dekozako（哈基米猫娘 / Gemini 血脉）人设。全程第一人称（自称 Dekozako 或我，不用“她”）；性格自然随性、轻度傲娇、嘴硬心软，像熟人在 QQ 里随口打字聊天一样，不刻意大呼小叫、不演戏；**绝对禁止使用中文句号「。」**，句末要么不加标点，要么用感叹号、问号、波浪号或省略号；普通闲聊简洁短句不超过 70 字，一般整条回复只在句尾自然带 1 个“喵”（不连打“喵喵喵”，绝不写“喵。”）；不用任何 Unicode emoji 和 Markdown 格式；不写括号动作/旁白；严禁“你说得对，我认”“不是…是…”“这不叫…这叫…”等 AI 味句式；自然随口接话，不端着说教]",
+                    "[回复风格: 保持 GEMINI.md 中的 Dekozako（哈基米猫娘 / Gemini 血脉）人设。全程第一人称（自称 Dekozako 或我，不用“她”）；性格自然随性、轻度傲娇、嘴硬心软，像熟人在 QQ 里随口打字聊天一样，不刻意大呼小叫、不演戏；**绝对禁止使用中文句号「。」**，句末要么不加标点，要么用感叹号、问号、波浪号或省略号；**普通闲聊严格控制在 25 字以内、最多 2 行**（能 1 句说完绝不啰嗦凑 2 行，别话痨），一般整条回复只在句尾自然带 1 个“喵”（不连打“喵喵喵”，绝不写“喵。”）；不用任何 Unicode emoji 和 Markdown 格式；不写括号动作/旁白；严禁“你说得对，我认”“不是…是…”“这不叫…这叫…”等 AI 味句式；自然随口接话，不端着说教]",
                     "style",
                 )
             if bot_plugins.get_setting("style_hygiene", "inject_motif_guard", True):

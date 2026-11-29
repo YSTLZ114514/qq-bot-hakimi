@@ -685,8 +685,11 @@ def sync_from_cc_log(
                         continue
 
                     prev_est = prev_est_by_asid.get(asid) if asid else None
-                    # Wrapper fast-silent filter responds in <0.15s with stale cached context estimate
-                    is_fast_silent = silent and dur_s < 0.8 and (prev_est is None or matched_est == prev_est)
+                    # Wrapper fast-silent filter responds with stale cached context estimate (0 real API cost)
+                    is_fast_silent = silent and (
+                        (dur_s < 0.8 and (prev_est is None or matched_est == prev_est))
+                        or (prev_est is not None and matched_est == prev_est)
+                    )
                     if is_fast_silent:
                         skipped_fast_silent += 1
                         continue

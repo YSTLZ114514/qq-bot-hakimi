@@ -385,6 +385,10 @@ export async function mount(container, ctx) {
             <div class="card-body stack-sm">
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
                 <label class="form-group">
+                  <span class="text-xs text-muted">累计总预算上限 (USD，0=不限)</span>
+                  <input class="input" type="number" step="1" min="0" name="total_budget_usd" value="${Number(cfg.total_budget_usd ?? 0)}" />
+                </label>
+                <label class="form-group">
                   <span class="text-xs text-muted">每日预算上限 (USD，0=不限)</span>
                   <input class="input" type="number" step="0.1" min="0" name="daily_budget_usd" value="${Number(cfg.daily_budget_usd ?? 0)}" />
                 </label>
@@ -418,7 +422,7 @@ export async function mount(container, ctx) {
                   <input class="input" type="number" step="5" min="0" max="100" name="alert_threshold_pct" value="${Number(cfg.alert_threshold_pct ?? 80)}" />
                 </label>
               </div>
-              <div class="text-xs text-muted">管理员私聊永远不会被暂停，随时可发 <code>/账单</code> 或 <code>/预算 0</code> 调整。</div>
+              <div class="text-xs text-muted">管理员私聊永远不会被暂停，随时可发 <code>/账单</code>、<code>/总预算 280</code> 或 <code>/预算 0</code> 调整。</div>
             </div>
           </div>
 
@@ -495,6 +499,7 @@ export async function mount(container, ctx) {
         usd_to_cny: Number(fd.get('usd_to_cny') || 7.25),
         daily_budget_usd: Number(fd.get('daily_budget_usd') || 0),
         monthly_budget_usd: Number(fd.get('monthly_budget_usd') || 0),
+        total_budget_usd: Number(fd.get('total_budget_usd') || 0),
         over_budget_action: String(fd.get('over_budget_action') || 'downgrade'),
         downgrade_model: String(fd.get('downgrade_model') || 'gemini-3.8-flash').trim(),
         tier2_budget_pct: Number(fd.get('tier2_budget_pct') ?? 200),
@@ -799,7 +804,7 @@ export async function mount(container, ctx) {
         ? `<span class="badge badge-sm badge-danger">≥${Number(bud.tier2_budget_pct || 200)}% 降智 · ${escapeHtml(bud.tier2_downgrade_model || 'gemini-3.5-flash-lite')}</span>`
         : bud.is_over_budget
           ? `<span class="badge badge-sm badge-danger">已超额 · ${escapeHtml(bud.over_budget_action_label || '')}</span>`
-          : (bud.daily_budget_usd > 0 || bud.monthly_budget_usd > 0)
+          : (bud.daily_budget_usd > 0 || bud.monthly_budget_usd > 0 || bud.total_budget_usd > 0)
             ? '<span class="badge badge-sm badge-success">预算正常</span>'
             : '<span class="badge badge-sm">未设上限</span>';
 
@@ -817,16 +822,22 @@ export async function mount(container, ctx) {
               <div class="progress-bar" style="height:5px;margin:4px 0;"><div class="progress-fill" style="width:${Math.min(100, Math.max(1, Number(cr.used_pct || 0))).toFixed(1)}%;"></div></div>
               <span class="kpi-sub">约 ${escapeHtml(fmtCny(cr.remaining_cny))} / ${escapeHtml(fmtUsd(cr.total_usd))}${cr.days_left != null ? ` · 剩 ${cr.days_left} 天到期` : ''}</span>
             </div>
-            <div class="kpi clickable" id="bill-kpi-budget" title="点击设置日/月预算上限与超额动作">
+            <div class="kpi clickable" id="bill-kpi-budget" title="点击设置总/日/月预算上限与超额动作">
               <span class="kpi-label"><span>预算控制</span>${budBadge}</span>
               <span class="kpi-value" style="font-size:20px;">${bud.daily_budget_usd > 0
                 ? `${escapeHtml(fmtUsd(todB.usd))} <span class="kpi-unit">/ ${escapeHtml(fmtUsd(bud.daily_budget_usd))}</span>`
                 : (bud.monthly_budget_usd > 0
                   ? `${escapeHtml(fmtUsd(monB.usd))} <span class="kpi-unit">/ ${escapeHtml(fmtUsd(bud.monthly_budget_usd))}</span>`
-                  : '未限额')}</span>
+                  : (bud.total_budget_usd > 0
+                    ? `${escapeHtml(fmtUsd(cr.total_spent_usd))} <span class="kpi-unit">/ ${escapeHtml(fmtUsd(bud.total_budget_usd))}</span>`
+                    : '未限额'))}</span>
               <span class="kpi-sub">${bud.daily_budget_usd > 0
                 ? `今日已用 ${Number(bud.daily_used_pct || 0).toFixed(1)}% · 策略：${escapeHtml(bud.over_budget_action_label || '')}`
-                : `私聊发 /预算 2 或点此设置日/月上限`}</span>
+                : (bud.monthly_budget_usd > 0
+                  ? `本月已用 ${Number(bud.monthly_used_pct || 0).toFixed(1)}% · 策略：${escapeHtml(bud.over_budget_action_label || '')}`
+                  : (bud.total_budget_usd > 0
+                    ? `总预算已用 ${Number(bud.total_used_pct || 0).toFixed(1)}% · 策略：${escapeHtml(bud.over_budget_action_label || '')}`
+                    : `私聊发 /总预算 280 或点此设置上限`))}</span>
             </div>
             <div class="kpi clickable" id="bill-kpi-report" title="点击修改每日私聊推送时间">
               <span class="kpi-label">每日账单日报</span>

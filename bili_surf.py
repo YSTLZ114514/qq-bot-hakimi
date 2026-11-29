@@ -473,7 +473,7 @@ def _record_bili_usage(res: Dict[str, Any], source: str = "bili_surf") -> None:
         usage = res.get("usage") or {}
         if res.get("ok") and usage:
             token_usage.record_usage(
-                usage,
+                usage=usage,
                 session_key="system:bili_surf",
                 source=source,
                 model=str(res.get("model") or "gemini-3.5-flash-lite"),
@@ -520,7 +520,7 @@ def run_browse_session(max_picks: int = 3) -> Dict[str, Any]:
         res = gemini_api_client.generate_content(
             [{"role": "user", "parts": [{"text": prompt}]}],
             model="gemini-3.5-flash-lite",
-            fallback_model="gemini-3.8-flash",
+            fallback_model="",
             thought_level="low",
             enable_web_search=False,
             response_mime_type="application/json",
@@ -927,7 +927,7 @@ def sync_bili_inbox_replies(limit: int = 12, generate_drafts: bool = True) -> Di
                 r = gemini_api_client.generate_content(
                     [{"role": "user", "parts": [{"text": p}]}],
                     model="gemini-3.5-flash-lite",
-                    fallback_model="gemini-3.8-flash",
+                    fallback_model="",
                     thought_level="low",
                     enable_web_search=False,
                     timeout=18.0,
@@ -1146,7 +1146,7 @@ def comment_on_video(bvid: str, custom_text: str = "", manual: bool = False) -> 
         res = gemini_api_client.generate_content(
             [{"role": "user", "parts": [{"text": prompt}]}],
             model="gemini-3.5-flash-lite",
-            fallback_model="gemini-3.8-flash",
+            fallback_model="",
             thought_level="low",
             enable_web_search=False,
             temperature=0.75,
@@ -1209,7 +1209,7 @@ def reply_to_inbox_item(item_id: str, custom_text: str = "", manual: bool = Fals
         r = gemini_api_client.generate_content(
             [{"role": "user", "parts": [{"text": p}]}],
             model="gemini-3.5-flash-lite",
-            fallback_model="gemini-3.8-flash",
+            fallback_model="",
             thought_level="low",
             enable_web_search=False,
             timeout=18.0,

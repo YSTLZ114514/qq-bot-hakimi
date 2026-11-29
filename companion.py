@@ -448,7 +448,7 @@ def _gen_deko_text(prompt: str, source: str = "companion") -> str:
     res = gemini_api_client.generate_content(
         [{"role": "user", "parts": [{"text": prompt}]}],
         model="gemini-3.5-flash-lite",
-        fallback_model="gemini-3.8-flash",
+        fallback_model="",
         thought_level="low",
         enable_web_search=False,
         temperature=0.75,
@@ -459,7 +459,7 @@ def _gen_deko_text(prompt: str, source: str = "companion") -> str:
         usage = res.get("usage") or {}
         if res.get("ok") and usage:
             token_usage.record_usage(
-                usage,
+                usage=usage,
                 session_key="system:companion",
                 source=source,
                 model=str(res.get("model") or "gemini-3.5-flash-lite"),

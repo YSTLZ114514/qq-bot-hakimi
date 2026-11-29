@@ -311,6 +311,10 @@ export async function mount(container, ctx) {
                 <input class="input" type="number" min="10" max="360" name="bili_comment_cooldown_mins" value="${Number(cfg.bili_comment_cooldown_mins ?? 60)}" />
               </label>
               <label class="form-group">
+                <span class="text-xs text-muted">自动评论最低评分 (10-20)</span>
+                <input class="input" type="number" min="10" max="20" name="bili_comment_min_score" value="${Number(cfg.bili_comment_min_score ?? 16)}" />
+              </label>
+              <label class="form-group">
                 <span class="row-sm text-sm"><input type="checkbox" name="bili_comment_notify_dm" ${cfg.bili_comment_notify_dm ? 'checked' : ''} /> 发完私聊汇报主人链接</span>
                 <span class="text-xs text-muted mt-4">默认关闭防话痨，主动问起也会如实告诉你</span>
               </label>
@@ -592,6 +596,7 @@ export async function mount(container, ctx) {
         bili_auto_comment_videos: Boolean(form.querySelector('[name="bili_auto_comment_videos"]')?.checked),
         bili_comment_daily_max: Number(fd.get('bili_comment_daily_max') || 3),
         bili_comment_cooldown_mins: Number(fd.get('bili_comment_cooldown_mins') || 60),
+        bili_comment_min_score: Number(fd.get('bili_comment_min_score') || 16),
         bili_comment_notify_dm: Boolean(form.querySelector('[name="bili_comment_notify_dm"]')?.checked),
       };
       saving = true;

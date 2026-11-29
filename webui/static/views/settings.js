@@ -144,6 +144,13 @@ const THOUGHT_KEYS = new Set([
   'MEMORY_EFFORT',
 ]);
 
+const MODEL_PICKER_KEYS = new Set([
+  'GEMINI_MODEL',
+  'GEMINI_ADMIN_DM_MODEL',
+  'GEMINI_FALLBACK_MODEL',
+  'MEMORY_MODEL',
+]);
+
 const THOUGHT_LABELS = {
   minimal: '极简',
   low: '轻度',
@@ -153,23 +160,52 @@ const THOUGHT_LABELS = {
 };
 
 const ENV_TAB_MAP = {
-  // Listening & pacing
+  // Listening, pacing & vision budget
   GUARD_AMBIENT_LISTEN: 'listening',
   GUARD_AMBIENT_GAP_SECS: 'listening',
+  GUARD_AMBIENT_BACKOFF: 'listening',
+  GUARD_AMBIENT_MAX_GAP_SECS: 'listening',
+  GUARD_AMBIENT_MAX_PER_HOUR: 'listening',
   AMBIENT_MAX_PER_WINDOW: 'listening',
   AMBIENT_WINDOW_SECS: 'listening',
   AMBIENT_MIN_GAP_SECS: 'listening',
   ACTIVE_CONV_WINDOW_SECS: 'listening',
   ACTIVE_CONV_MIN_GAP_SECS: 'listening',
   ACTIVE_CONV_MAX_PER_WINDOW: 'listening',
+  ADMIN_PRESENCE_WINDOW_SECS: 'listening',
+  GUARD_GROUP_MAX_PER_MIN: 'listening',
+  GUARD_GROUP_MAX_PER_HOUR: 'listening',
+  GUARD_GROUP_PACE_MIN_SECS: 'listening',
+  GUARD_GROUP_PACE_MAX_SECS: 'listening',
   GROUP_HISTORY_COUNT: 'listening',
-  // Reasoning & models
-  AGY_LURK_THOUGHT_LEVEL: 'reasoning',
+  LOW_SIGNAL_FILLER: 'listening',
+  GUARD_IMAGE_BUDGET: 'listening',
+  GUARD_IMAGE_DEDUP_SECS: 'listening',
+  GUARD_IMAGE_AMBIENT_WINDOW_SECS: 'listening',
+  GUARD_IMAGE_AMBIENT_MAX: 'listening',
+  LURK_IMAGE_MAX_DIM: 'listening',
+  // Reasoning, models & API backend
+  GEMINI_MODEL: 'reasoning',
+  GEMINI_ADMIN_DM_MODEL: 'reasoning',
+  GEMINI_FALLBACK_MODEL: 'reasoning',
+  MEMORY_MODEL: 'reasoning',
   AGY_THOUGHT_LEVEL: 'reasoning',
+  AGY_LURK_THOUGHT_LEVEL: 'reasoning',
   AGY_TASK_THOUGHT_LEVEL: 'reasoning',
   MEMORY_EFFORT: 'reasoning',
-  MEMORY_MODEL: 'reasoning',
-  // Repeat & forward
+  GEMINI_WEB_SEARCH: 'reasoning',
+  LLM_BACKEND: 'reasoning',
+  GEMINI_API_MODE: 'reasoning',
+  VERTEX_PROJECT_ID: 'reasoning',
+  VERTEX_LOCATION: 'reasoning',
+  VERTEX_CREDENTIALS_JSON: 'reasoning',
+  GEMINI_API_KEY: 'reasoning',
+  GEMINI_API_BASE_URL: 'reasoning',
+  GEMINI_TIMEOUT_SECS: 'reasoning',
+  GEMINI_PROXY: 'reasoning',
+  GEMINI_PROXY_AUTO: 'reasoning',
+  GEMINI_SAFETY_BLOCK_NONE: 'reasoning',
+  // Repeat, split bubbles & forward
   REPEAT_ENABLED: 'repeat',
   REPEAT_PHOTOS: 'repeat',
   REPEAT_MIN_COUNT: 'repeat',
@@ -177,24 +213,110 @@ const ENV_TAB_MAP = {
   REPEAT_COOLDOWN_SECS: 'repeat',
   REPEAT_MAX_CHARS: 'repeat',
   REPEAT_BLOCK_WORDS: 'repeat',
+  GUARD_SPLIT_ENABLED: 'repeat',
+  GUARD_SPLIT_MIN_CHARS: 'repeat',
+  GUARD_SPLIT_MAX_PARTS: 'repeat',
+  GUARD_SPLIT_DELAY_MIN_SECS: 'repeat',
+  GUARD_SPLIT_DELAY_MAX_SECS: 'repeat',
   FORWARD_LONG_MSG_GROUP: 'repeat',
   FORWARD_LONG_MSG_DM: 'repeat',
   FORWARD_MIN_CHARS: 'repeat',
   FORWARD_MIN_LINES: 'repeat',
   FORWARD_NODE_MAX_CHARS: 'repeat',
   FORWARD_NICKNAME: 'repeat',
-  // Style & display
+  // Style, cues & prompt hygiene
   BOT_CALL_NAMES: 'style',
   BOT_SOFT_CALL_CUES: 'style',
   BOT_OVERUSED_MOTIFS: 'style',
+  UPSTREAM_ERROR_REPLY: 'style',
+  ADMIN_DM_TURBO: 'style',
   BOT_OVERUSED_LOOKBACK: 'style',
   BOT_CASUAL_MAX_CHARS: 'style',
   BOT_FILLER_OPENER_LOOKBACK: 'style',
+  BOT_PROMPT_MODE: 'style',
+  BOT_PROMPT_REFRESH_TURNS: 'style',
+  BOT_HISTORY_DELTA: 'style',
   CC_SILENT_QUEUE_NOTICE: 'style',
   CC_SILENT_AUTO_COMPRESS: 'style',
   CC_SILENT_IDLE_RESET: 'style',
-  ADMIN_DM_TURBO: 'style',
 };
+
+// Risky / technical / fine-tuning keys tucked into each tab's collapsible "高级选项" section
+const ADVANCED_KEYS = new Set([
+  // listening
+  'GUARD_AMBIENT_GAP_SECS',
+  'GUARD_AMBIENT_BACKOFF',
+  'GUARD_AMBIENT_MAX_GAP_SECS',
+  'GUARD_AMBIENT_MAX_PER_HOUR',
+  'AMBIENT_WINDOW_SECS',
+  'ACTIVE_CONV_MIN_GAP_SECS',
+  'ADMIN_PRESENCE_WINDOW_SECS',
+  'GUARD_GROUP_PACE_MIN_SECS',
+  'GUARD_GROUP_PACE_MAX_SECS',
+  'GROUP_HISTORY_COUNT',
+  'LOW_SIGNAL_FILLER',
+  'GUARD_IMAGE_BUDGET',
+  'GUARD_IMAGE_DEDUP_SECS',
+  'GUARD_IMAGE_AMBIENT_WINDOW_SECS',
+  'GUARD_IMAGE_AMBIENT_MAX',
+  'LURK_IMAGE_MAX_DIM',
+  // reasoning (credentials / endpoints / proxy / timeouts)
+  'LLM_BACKEND',
+  'GEMINI_API_MODE',
+  'VERTEX_PROJECT_ID',
+  'VERTEX_LOCATION',
+  'VERTEX_CREDENTIALS_JSON',
+  'GEMINI_API_KEY',
+  'GEMINI_API_BASE_URL',
+  'GEMINI_TIMEOUT_SECS',
+  'GEMINI_PROXY',
+  'GEMINI_PROXY_AUTO',
+  'GEMINI_SAFETY_BLOCK_NONE',
+  // repeat / split / forward
+  'REPEAT_WINDOW_SECS',
+  'REPEAT_COOLDOWN_SECS',
+  'REPEAT_MAX_CHARS',
+  'GUARD_SPLIT_DELAY_MIN_SECS',
+  'GUARD_SPLIT_DELAY_MAX_SECS',
+  'FORWARD_MIN_CHARS',
+  'FORWARD_MIN_LINES',
+  'FORWARD_NODE_MAX_CHARS',
+  // style
+  'BOT_OVERUSED_LOOKBACK',
+  'BOT_CASUAL_MAX_CHARS',
+  'BOT_FILLER_OPENER_LOOKBACK',
+  'BOT_PROMPT_MODE',
+  'BOT_PROMPT_REFRESH_TURNS',
+  'BOT_HISTORY_DELTA',
+  'CC_SILENT_QUEUE_NOTICE',
+  'CC_SILENT_AUTO_COMPRESS',
+  'CC_SILENT_IDLE_RESET',
+  'display_thinking_messages',
+  'display_tool_messages',
+  'display_reply_footer',
+  // memory_cfg (TOML low-level + DB/window/decay/embedding)
+  'auto_compress_max_tokens',
+  'auto_compress_min_gap_mins',
+  'auto_compress_hard_max_tokens',
+  'auto_compress_hard_min_gap_mins',
+  'agent_session_idle_timeout_mins',
+  // system (ports / tokens / paths / external overrides)
+  'NAPCAT_HTTP_URL',
+  'NAPCAT_WS_URL',
+  'NAPCAT_TOKEN',
+  'NAPCAT_WS_TOKEN',
+  'GUARD_LISTEN_PORT',
+  'GUARD_UDP_PORT',
+  'GUARD_BUSY_TTL_SECS',
+  'GUARD_DM_BUSY_TTL_SECS',
+  'AGY_BIN',
+  'AGY_WORK_DIR',
+  'CHAT_SANDBOX_DIR',
+  'ONEBOT_CLIENT_DIR',
+  'BILI_ACCOUNT_NAME',
+  'BILI_CONFIG_FILE',
+  'BILI_CRED_FILE',
+]);
 
 const MEMORY_COMMON_KEYS = new Set([
   'USER_MEMORY_ENABLED',
@@ -207,7 +329,7 @@ const TABS = [
   { id: 'presets', label: '场景预设', icon: 'layers' },
   { id: 'listening', label: '监听与冒泡', icon: 'activity' },
   { id: 'reasoning', label: '模型与思考', icon: 'cpu' },
-  { id: 'repeat', label: '复读与转发', icon: 'repeat' },
+  { id: 'repeat', label: '复读与分段', icon: 'repeat' },
   { id: 'style', label: '口癖与显示', icon: 'chat' },
   { id: 'memory_cfg', label: '记忆与会话', icon: 'brain' },
   { id: 'system', label: '基础与连接', icon: 'server' },
@@ -359,11 +481,13 @@ export async function mount(container, ctx) {
       const items = grp.fields || grp.items || [];
       for (const it of items) {
         let tab = ENV_TAB_MAP[it.key];
-        let advanced = false;
+        let advanced = ADVANCED_KEYS.has(it.key);
         if (!tab) {
           if (gid === 'memory') {
             tab = 'memory_cfg';
             advanced = !MEMORY_COMMON_KEYS.has(it.key);
+          } else if (gid === 'gemini_api') {
+            tab = 'reasoning';
           } else if (gid === 'identity' || gid === 'connection') {
             tab = 'system';
           } else if (gid === 'persona_cues') {
@@ -391,7 +515,7 @@ export async function mount(container, ctx) {
     }
 
     for (const ts of TOML_SPECS) {
-      list.push({ ...ts, schemaGroup: 'toml', advanced: false });
+      list.push({ ...ts, schemaGroup: 'toml', advanced: ADVANCED_KEYS.has(ts.key) });
     }
 
     allFields = list;
@@ -566,7 +690,7 @@ export async function mount(container, ctx) {
     const fid = `${field.source}:${field.key}`;
     const val = getVal(field, false);
     const dirty = !valuesEqual(getVal(field, true), val, field.type);
-    const isStack = field.type === 'tags' || field.key === 'MEMORY_MODEL';
+    const isStack = field.type === 'tags' || MODEL_PICKER_KEYS.has(field.key);
 
     let controlHtml = '';
     if (field.type === 'boolean') {
@@ -591,16 +715,16 @@ export async function mount(container, ctx) {
           `).join('')}
         </div>
       `;
-    } else if (field.key === 'MEMORY_MODEL') {
-      const presets = Array.isArray(wbData?.memory_model_options)
+    } else if (MODEL_PICKER_KEYS.has(field.key)) {
+      const presets = Array.isArray(wbData?.memory_model_options) && wbData.memory_model_options.length
         ? wbData.memory_model_options
-        : ['gemini-4-neon', 'gemini-3-flash', 'gemini-2.5-pro', 'gemini-2.5-flash'];
+        : ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-2.5-pro'];
       const cur = String(val || '');
       controlHtml = `
         <div class="stack-sm" style="width:100%;">
           <div class="filter-pills">
             ${presets.map((m) => `
-              <button type="button" class="pill-btn ${cur === m ? 'active' : ''}" data-model-pick="${escapeHtml(m)}">${escapeHtml(m)}</button>
+              <button type="button" class="pill-btn ${cur === m ? 'active' : ''}" data-model-pick="${escapeHtml(m)}" data-model-pick-fid="${escapeHtml(fid)}">${escapeHtml(m)}</button>
             `).join('')}
           </div>
           <input type="text" class="input input-sm mono" data-fid="${escapeHtml(fid)}" value="${escapeHtml(cur)}" placeholder="或输入自定义模型 ID" style="max-width:340px;" />
@@ -884,6 +1008,27 @@ export async function mount(container, ctx) {
     `;
   }
 
+  function renderAdvancedAccordion(advFields, subtitle = '底层/高风险参数，改错可能影响连接、限流或稳定性，不熟悉建议保持默认') {
+    if (!advFields || !advFields.length) return '';
+    const dirtyCount = advFields.filter((f) => !valuesEqual(getVal(f, true), getVal(f, false), f.type)).length;
+    return `
+      <details class="card accordion-card"${dirtyCount > 0 ? ' open' : ''}>
+        <summary>
+          <div>
+            <div class="font-semibold">
+              高级选项
+              <span class="text-muted" style="font-weight:500;">${advFields.length}</span>
+              ${dirtyCount > 0 ? `<span class="badge badge-sm badge-amber" style="margin-left:6px;">已改 ${dirtyCount} 项</span>` : ''}
+            </div>
+            <div class="text-xs text-muted">${escapeHtml(subtitle)}</div>
+          </div>
+          <span class="accordion-chevron">${createIcon('chevronDown', 15)}</span>
+        </summary>
+        <div class="setting-list">${advFields.map(renderFieldRow).join('')}</div>
+      </details>
+    `;
+  }
+
   function renderBody() {
     const body = container.querySelector('#set-body');
     if (!body || !wbData || !cfgData) return;
@@ -905,28 +1050,45 @@ export async function mount(container, ctx) {
     if (activeTab === 'presets') {
       html = renderPresetsTab();
     } else if (activeTab === 'listening') {
-      const fields = allFields.filter((f) => f.tab === 'listening');
-      html = `<div class="stack-lg">${renderPacingSummary()}${renderFieldsCard('监听与群聊冒泡节流', '控制全群被动监听、主动接话频率与热聊连续追问节奏', fields, 'ambient_listen')}</div>`;
-    } else if (activeTab === 'reasoning') {
-      const fields = allFields.filter((f) => f.tab === 'reasoning');
-      html = renderFieldsCard('思考强度与记忆模型', '按场景分层调节思考深度（潜水 / 闲聊 / 复杂任务），平衡智商与响应速度', fields);
-    } else if (activeTab === 'repeat') {
-      const repeatFields = allFields.filter((f) => f.tab === 'repeat' && f.key.startsWith('REPEAT_'));
-      const fwdFields = allFields.filter((f) => f.tab === 'repeat' && f.key.startsWith('FORWARD_'));
+      const commonFields = allFields.filter((f) => f.tab === 'listening' && !f.advanced);
+      const advFields = allFields.filter((f) => f.tab === 'listening' && f.advanced);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('群聊复读机制', '控制复读阈值、窗口、冷却与屏蔽词', repeatFields, 'repeat_chain')}
+          ${renderPacingSummary()}
+          ${renderFieldsCard('监听与群聊频率控制', '常用开关：被动监听、主动冒泡频率、活跃追问与每分/每小时回复上限', commonFields, 'ambient_listen')}
+          ${renderAdvancedAccordion(advFields, '底层节流延迟、指数退避、管理员在场窗口、低信号过滤与群图视觉预算（不懂建议保持默认）')}
+        </div>
+      `;
+    } else if (activeTab === 'reasoning') {
+      const commonFields = allFields.filter((f) => f.tab === 'reasoning' && !f.advanced);
+      const advFields = allFields.filter((f) => f.tab === 'reasoning' && f.advanced);
+      html = `
+        <div class="stack-lg">
+          ${renderFieldsCard('模型选择与思考深度', '分别配置群聊模型、主人私聊专属模型、记忆模型与各场景思考强度', commonFields)}
+          ${renderAdvancedAccordion(advFields, '后端渠道、Vertex 项目与凭证、API Key、Base URL、超时、代理与安全拦截（改错可能导致无法连上模型）')}
+        </div>
+      `;
+    } else if (activeTab === 'repeat') {
+      const repeatCommon = allFields.filter((f) => f.tab === 'repeat' && !f.advanced && f.key.startsWith('REPEAT_'));
+      const splitCommon = allFields.filter((f) => f.tab === 'repeat' && !f.advanced && f.key.startsWith('GUARD_SPLIT_'));
+      const fwdCommon = allFields.filter((f) => f.tab === 'repeat' && !f.advanced && f.key.startsWith('FORWARD_'));
+      const advFields = allFields.filter((f) => f.tab === 'repeat' && f.advanced);
+      html = `
+        <div class="stack-lg">
+          ${renderFieldsCard('拟人分段气泡发送', '把较长回复自然拆成连续短气泡发出（仅算 1 次模型调用）', splitCommon)}
+          ${renderFieldsCard('群聊复读机制', '控制复读开关、连发阈值与屏蔽词', repeatCommon, 'repeat_chain')}
           ${renderRepeatTesterCard()}
-          ${renderFieldsCard('长消息合并转发', '长回复自动转为 QQ 合并转发卡片，避免刷屏', fwdFields, 'long_msg_forward')}
+          ${renderFieldsCard('长消息合并转发', '过长回复自动转为 QQ 合并转发卡片，避免刷屏', fwdCommon, 'long_msg_forward')}
+          ${renderAdvancedAccordion(advFields, '复读窗口/冷却/字数上限、分段打字停顿秒数、合并转发阈值与单节点字数上限')}
         </div>
       `;
     } else if (activeTab === 'style') {
-      const cueFields = allFields.filter((f) => f.tab === 'style' && f.key.startsWith('BOT_'));
-      const dispFields = allFields.filter((f) => f.tab === 'style' && !f.key.startsWith('BOT_'));
+      const commonFields = allFields.filter((f) => f.tab === 'style' && !f.advanced);
+      const advFields = allFields.filter((f) => f.tab === 'style' && f.advanced);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('点名唤起与口癖兜底', '配置唤起昵称、软点名提示词以及高频口癖防复读规则', cueFields, 'style_hygiene')}
-          ${renderFieldsCard('过程消息显示与静默抑制', '控制思考/工具提示显示、队列通知静默与管理员私聊 Turbo', dispFields)}
+          ${renderFieldsCard('点名唤起与常用风格', '配置唤起昵称、软点名词、口癖避让、报错兜底与管理员私聊 Turbo', commonFields, 'style_hygiene')}
+          ${renderAdvancedAccordion(advFields, '提示词瘦身与增量历史策略、标点/口癖回溯参数、过程消息显示与排队静默开关')}
         </div>
       `;
     } else if (activeTab === 'memory_cfg') {
@@ -934,24 +1096,15 @@ export async function mount(container, ctx) {
       const advFields = allFields.filter((f) => f.tab === 'memory_cfg' && f.advanced);
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('常用记忆与会话生命周期', '开关长期记忆、群共享记忆、Sleep 整理与会话自动压缩/回收', commonFields, 'memory_recall')}
-          <details class="card accordion-card">
-            <summary>
-              <div>
-                <div class="font-semibold">高级参数 <span class="text-muted" style="font-weight:500;">${advFields.length}</span></div>
-                <div class="text-xs text-muted">SQLite 路径、提取窗口、衰减半衰期、Embedding 与历史查询</div>
-              </div>
-              <span class="accordion-chevron">${createIcon('chevronDown', 15)}</span>
-            </summary>
-            <div class="setting-list">${advFields.map(renderFieldRow).join('')}</div>
-          </details>
+          ${renderFieldsCard('常用记忆与会话开关', '开关长期记忆、群共享记忆、夜间整理、历史翻查与会话自动压缩/静默重置', commonFields, 'memory_recall')}
+          ${renderAdvancedAccordion(advFields, 'SQLite/v1 路径、提取窗口、召回条数、衰减半衰期、Embedding、自动压缩阈值与进程回收时长')}
         </div>
       `;
     } else if (activeTab === 'system') {
       const consistency = cfgData.consistency || {};
       const problems = Array.isArray(consistency.problems) ? consistency.problems : [];
-      const idFields = allFields.filter((f) => f.tab === 'system' && f.schemaGroup === 'identity');
-      const connFields = allFields.filter((f) => f.tab === 'system' && f.schemaGroup !== 'identity');
+      const commonFields = allFields.filter((f) => f.tab === 'system' && !f.advanced);
+      const advFields = allFields.filter((f) => f.tab === 'system' && f.advanced);
 
       const consistencyHtml = consistency.valid === false || problems.length > 0
         ? `
@@ -976,8 +1129,8 @@ export async function mount(container, ctx) {
       html = `
         <div class="stack-lg">
           ${consistencyHtml}
-          ${renderFieldsCard('身份、管理员与群白名单', '配置机器人 QQ、管理员白名单与忽略的其他机器人', idFields)}
-          ${renderFieldsCard('NapCat 连接、端口与路径', '修改端口或连接地址后需重启对应服务生效', connFields)}
+          ${renderFieldsCard('身份、管理员与群白名单', '配置机器人 QQ、管理员白名单、群聊白名单与忽略的其他机器人', commonFields)}
+          ${renderAdvancedAccordion(advFields, 'OneBot/NapCat 地址与密钥、ws-guard 本地端口与超时、CLI/沙箱/本地协议端与 B 站路径（改错易断连）')}
           <details class="card accordion-card">
             <summary>
               <div>
@@ -1129,8 +1282,10 @@ export async function mount(container, ctx) {
           syncZeroControlUi(body, fid, field, v);
         } else {
           setVal(field, el.value);
-          if (fid === 'env:MEMORY_MODEL') {
-            body.querySelectorAll('[data-model-pick]').forEach((b) => b.classList.toggle('active', b.dataset.modelPick === el.value));
+          if (MODEL_PICKER_KEYS.has(field.key)) {
+            body.querySelectorAll(`[data-model-pick-fid="${CSS.escape(fid)}"]`).forEach((b) => {
+              b.classList.toggle('active', b.dataset.modelPick === el.value);
+            });
           }
         }
         const row = body.querySelector(`[data-row-fid="${CSS.escape(fid)}"]`);
@@ -1211,17 +1366,20 @@ export async function mount(container, ctx) {
       });
     });
 
-    // Model quick pick chips
+    // Model quick pick chips (for all model picker fields)
     body.querySelectorAll('[data-model-pick]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const field = fieldMap.get('env:MEMORY_MODEL');
+        const fid = btn.dataset.modelPickFid || 'env:MEMORY_MODEL';
+        const field = fieldMap.get(fid);
         if (!field) return;
         const val = btn.dataset.modelPick;
         setVal(field, val);
-        const inp = body.querySelector('[data-fid="env:MEMORY_MODEL"]');
+        const inp = body.querySelector(`[data-fid="${CSS.escape(fid)}"]`);
         if (inp) inp.value = val;
-        body.querySelectorAll('[data-model-pick]').forEach((b) => b.classList.toggle('active', b === btn));
-        const row = body.querySelector('[data-row-fid="env:MEMORY_MODEL"]');
+        body.querySelectorAll(`[data-model-pick-fid="${CSS.escape(fid)}"]`).forEach((b) => {
+          b.classList.toggle('active', b.dataset.modelPick === val);
+        });
+        const row = body.querySelector(`[data-row-fid="${CSS.escape(fid)}"]`);
         if (row) {
           row.classList.toggle('is-dirty', !valuesEqual(getVal(field, true), getVal(field, false), field.type));
         }

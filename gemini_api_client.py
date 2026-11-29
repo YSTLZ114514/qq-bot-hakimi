@@ -243,7 +243,7 @@ def resolve_gemini_proxy() -> str:
         except Exception:
             pass
 
-    auto_flag = os.environ.get("GEMINI_PROXY_AUTO", "1").strip().lower() not in ("0", "false", "no", "off")
+    auto_flag = os.environ.get("GEMINI_PROXY_AUTO", "0").strip().lower() in ("1", "true", "yes", "on")
     if not chosen and auto_flag:
         for port in _COMMON_LOCAL_PROXY_PORTS:
             cand = f"http://127.0.0.1:{port}"
@@ -881,6 +881,7 @@ def generate_json(
     *,
     model: str | None = None,
     effort: str | None = None,
+    max_output_tokens: int = 2048,
     timeout: float = 90.0,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Call Gemini API expecting a JSON object response. Returns `(parsed_dict, meta)`."""
@@ -907,15 +908,15 @@ def generate_json(
         )
 
     use_model = (model or _reload_bot_env_value("MEMORY_MODEL", DEFAULT_FALLBACK_MODEL)).strip()
-    fallback = get_fallback_model()
     res = generate_content(
         [{"role": "user", "parts": [{"text": full_prompt}]}],
         model=use_model,
-        fallback_model=fallback if fallback != use_model else get_primary_model(),
+        fallback_model="",
         thought_level=effort or "low",
         enable_web_search=False,
         response_mime_type="application/json",
         response_json_schema=schema_obj,
+        max_output_tokens=max_output_tokens,
         timeout=timeout,
     )
     if not res.get("ok"):

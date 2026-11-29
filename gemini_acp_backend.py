@@ -42,8 +42,8 @@ except Exception:
     bot_permissions = None  # type: ignore[assignment]
 
 SESSIONS_DIR = os.path.join(_SCRIPT_DIR, "data", "gemini_sessions")
-MAX_STORED_TURNS = 24   # trigger batch-trim at 12 exchanges (keeps context compact ~10-14K)
-TRIM_TARGET_TURNS = 14  # trim down to 7 exchanges in ONE batch so prefix cache stays hot for 5+ turns!
+MAX_STORED_TURNS = 36   # trigger batch-trim at 18 exchanges (keeps prefix cache hot for 11 consecutive turns!)
+TRIM_TARGET_TURNS = 14  # trim down to 7 exchanges in ONE batch so message #0 stays stable across 11 turns
 KEEP_IMAGE_TURNS = 1    # keep inline base64 images only for the newest user turn
 CONTEXT_WINDOW_SIZE = 1000000
 
@@ -89,11 +89,11 @@ def _default_model_for_cwd(cwd: str) -> str:
 
 def _fallback_model_for(cur_model: str) -> str:
     fb = gemini_api_client.get_fallback_model()
-    if fb and fb != cur_model:
-        return fb
+    if fb:
+        return fb if fb != cur_model else ""
     if cur_model == "gemini-3.8-flash":
         return "gemini-3.5-flash-lite"
-    return "gemini-3.8-flash"
+    return "gemini-3.5-flash-lite" if cur_model != "gemini-3.5-flash-lite" else ""
 
 
 def _read_system_instruction(cwd: str) -> str:

@@ -87,6 +87,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "usd_to_jpy": 158.2,
     "daily_budget_usd": 0.0,
     "monthly_budget_usd": 0.0,
+    "total_budget_usd": 0.0,
     "over_budget_action": "downgrade",  # warn | downgrade | pause_group | pause_all
     "downgrade_model": "gemini-3.8-flash",
     "tier2_budget_pct": 200,
@@ -111,7 +112,7 @@ _CFG_LOCK = threading.Lock()
 _CFG_CACHE: Dict[str, Any] = {"mtime": -1.0, "data": None}
 
 _GUARD_LOCK = threading.Lock()
-_GUARD_CACHE: Dict[str, Any] = {"ts": 0.0, "today_usd": 0.0, "month_usd": 0.0}
+_GUARD_CACHE: Dict[str, Any] = {"ts": 0.0, "today_usd": 0.0, "month_usd": 0.0, "all_time_usd": 0.0}
 _GUARD_CACHE_TTL = 15.0
 
 
@@ -170,6 +171,7 @@ def _normalize_config(raw: Any) -> Dict[str, Any]:
     cfg["usd_to_jpy"] = round(_safe_float(src.get("usd_to_jpy"), cfg["usd_to_jpy"], 1.0, 10000.0), 4)
     cfg["daily_budget_usd"] = round(_safe_float(src.get("daily_budget_usd"), cfg["daily_budget_usd"], 0.0, 100000.0), 4)
     cfg["monthly_budget_usd"] = round(_safe_float(src.get("monthly_budget_usd"), cfg["monthly_budget_usd"], 0.0, 100000.0), 4)
+    cfg["total_budget_usd"] = round(_safe_float(src.get("total_budget_usd"), cfg["total_budget_usd"], 0.0, 1000000.0), 4)
     act = str(src.get("over_budget_action") or cfg["over_budget_action"]).strip().lower()
     cfg["over_budget_action"] = act if act in VALID_ACTIONS else "downgrade"
     dm = str(src.get("downgrade_model") or cfg["downgrade_model"]).strip()
@@ -753,15 +755,18 @@ def get_billing_summary(
         "est_days_remaining": est_days_remaining,
     }
 
-    # Budget evaluation (supports Tier 1 >= 100% and Tier 2 >= tier2_budget_pct, default 200%)
+    # Budget evaluation (supports daily, monthly, and cumulative total limits + Tier 2)
     daily_cap = float(cfg["daily_budget_usd"])
     monthly_cap = float(cfg["monthly_budget_usd"])
+    total_cap = float(cfg.get("total_budget_usd") or 0.0)
     daily_pct = round((float(today_b["usd"]) / daily_cap * 100.0), 1) if daily_cap > 0 else 0.0
     monthly_pct = round((float(month_b["usd"]) / monthly_cap * 100.0), 1) if monthly_cap > 0 else 0.0
-    max_pct = max(daily_pct, monthly_pct)
+    total_pct = round((float(total_spent) / total_cap * 100.0), 1) if total_cap > 0 else 0.0
+    max_pct = max(daily_pct, monthly_pct, total_pct)
     over_daily = daily_cap > 0 and float(today_b["usd"]) >= daily_cap
     over_monthly = monthly_cap > 0 and float(month_b["usd"]) >= monthly_cap
-    is_over = over_daily or over_monthly
+    over_total = total_cap > 0 and float(total_spent) >= total_cap
+    is_over = over_daily or over_monthly or over_total
     tier2_pct = int(cfg.get("tier2_budget_pct") or 0)
     is_tier2 = is_over and tier2_pct > 0 and max_pct >= tier2_pct
     over_action = str(cfg["over_budget_action"])
@@ -771,10 +776,14 @@ def get_billing_summary(
         "daily_budget_cny": round(daily_cap * float(cfg["usd_to_cny"]), 2),
         "monthly_budget_usd": monthly_cap,
         "monthly_budget_cny": round(monthly_cap * float(cfg["usd_to_cny"]), 2),
+        "total_budget_usd": total_cap,
+        "total_budget_cny": round(total_cap * float(cfg["usd_to_cny"]), 2),
         "daily_used_pct": daily_pct,
         "monthly_used_pct": monthly_pct,
+        "total_used_pct": total_pct,
         "over_daily": over_daily,
         "over_monthly": over_monthly,
+        "over_total": over_total,
         "is_over_budget": is_over,
         "is_tier2": is_tier2,
         "tier": 2 if is_tier2 else (1 if is_over else 0),
@@ -812,11 +821,15 @@ def get_billing_summary(
 # Fast Budget Guard (called on hot path by ws-guard and gemini_acp_backend)
 # ---------------------------------------------------------------------------
 
-def _get_today_month_usd_cached(db_path: Optional[str] = None) -> tuple[float, float]:
+def _get_spend_usd_cached(db_path: Optional[str] = None) -> tuple[float, float, float]:
     now = time.time()
     with _GUARD_LOCK:
         if now - float(_GUARD_CACHE.get("ts") or 0.0) < _GUARD_CACHE_TTL:
-            return float(_GUARD_CACHE["today_usd"]), float(_GUARD_CACHE["month_usd"])
+            return (
+                float(_GUARD_CACHE["today_usd"]),
+                float(_GUARD_CACHE["month_usd"]),
+                float(_GUARD_CACHE.get("all_time_usd") or 0.0),
+            )
 
     cfg = load_config()
     pricing = cfg["pricing"]
@@ -825,12 +838,14 @@ def _get_today_month_usd_cached(db_path: Optional[str] = None) -> tuple[float, f
     month_prefix = dt_now.strftime("%Y-%m-")
     today_usd = 0.0
     month_usd = 0.0
+    all_time_usd = 0.0
 
     conn = _open_token_db(db_path)
     if conn is not None:
         try:
             today_usd = float(_aggregate_cost_for_where(conn, "day_key = ?", (today_key,), pricing)["usd"])
             month_usd = float(_aggregate_cost_for_where(conn, "day_key LIKE ?", (f"{month_prefix}%",), pricing)["usd"])
+            all_time_usd = float(_aggregate_cost_for_where(conn, "1=1", (), pricing)["usd"])
         except Exception:
             pass
         finally:
@@ -840,7 +855,13 @@ def _get_today_month_usd_cached(db_path: Optional[str] = None) -> tuple[float, f
         _GUARD_CACHE["ts"] = now
         _GUARD_CACHE["today_usd"] = today_usd
         _GUARD_CACHE["month_usd"] = month_usd
-    return today_usd, month_usd
+        _GUARD_CACHE["all_time_usd"] = all_time_usd
+    return today_usd, month_usd, all_time_usd
+
+
+def _get_today_month_usd_cached(db_path: Optional[str] = None) -> tuple[float, float]:
+    t, m, _ = _get_spend_usd_cached(db_path=db_path)
+    return t, m
 
 
 def evaluate_budget_guard(
@@ -855,8 +876,9 @@ def evaluate_budget_guard(
     cfg = load_config()
     daily_cap = float(cfg["daily_budget_usd"])
     monthly_cap = float(cfg["monthly_budget_usd"])
+    total_cap = float(cfg.get("total_budget_usd") or 0.0)
 
-    if daily_cap <= 0 and monthly_cap <= 0:
+    if daily_cap <= 0 and monthly_cap <= 0 and total_cap <= 0:
         return {
             "over_budget": False,
             "tier": 0,
@@ -866,16 +888,20 @@ def evaluate_budget_guard(
             "reason": "",
             "today_usd": 0.0,
             "month_usd": 0.0,
+            "total_usd": 0.0,
         }
 
-    today_usd, month_usd = _get_today_month_usd_cached(db_path=db_path)
+    today_usd, month_usd, all_time_usd = _get_spend_usd_cached(db_path=db_path)
+    total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
     daily_pct = (today_usd / daily_cap * 100.0) if daily_cap > 0 else 0.0
     monthly_pct = (month_usd / monthly_cap * 100.0) if monthly_cap > 0 else 0.0
-    max_pct = max(daily_pct, monthly_pct)
+    total_pct = (total_usd / total_cap * 100.0) if total_cap > 0 else 0.0
+    max_pct = max(daily_pct, monthly_pct, total_pct)
     over_daily = daily_cap > 0 and today_usd >= daily_cap
     over_monthly = monthly_cap > 0 and month_usd >= monthly_cap
+    over_total = total_cap > 0 and total_usd >= total_cap
 
-    if not over_daily and not over_monthly:
+    if not over_daily and not over_monthly and not over_total:
         return {
             "over_budget": False,
             "tier": 0,
@@ -885,6 +911,7 @@ def evaluate_budget_guard(
             "reason": "",
             "today_usd": today_usd,
             "month_usd": month_usd,
+            "total_usd": total_usd,
         }
 
     tier2_pct = int(cfg.get("tier2_budget_pct") or 0)
@@ -895,6 +922,8 @@ def evaluate_budget_guard(
         reasons.append(f"今日花费 {format_usd(today_usd)} 已达日上限 {format_usd(daily_cap)} ({daily_pct:.0f}%)")
     if over_monthly:
         reasons.append(f"本月花费 {format_usd(month_usd)} 已达月上限 {format_usd(monthly_cap)} ({monthly_pct:.0f}%)")
+    if over_total:
+        reasons.append(f"累计花费 {format_usd(total_usd)} 已达总上限 {format_usd(total_cap)} ({total_pct:.0f}%)")
     reason = "；".join(reasons)
 
     action = str(cfg["over_budget_action"])
@@ -924,6 +953,7 @@ def evaluate_budget_guard(
         "reason": reason,
         "today_usd": today_usd,
         "month_usd": month_usd,
+        "total_usd": total_usd,
     }
 
 
@@ -981,6 +1011,8 @@ def format_qq_billing_report(
         b_parts.append(f"日上限 {format_usd(budget['daily_budget_usd'])}（已用 {budget['daily_used_pct']:.1f}%）")
     if budget["monthly_budget_usd"] > 0:
         b_parts.append(f"月上限 {format_usd(budget['monthly_budget_usd'])}（已用 {budget['monthly_used_pct']:.1f}%）")
+    if budget.get("total_budget_usd", 0) > 0:
+        b_parts.append(f"总上限 {format_usd(budget['total_budget_usd'])}（已用 {budget['total_used_pct']:.1f}%）")
     if b_parts:
         if budget.get("is_tier2"):
             status_tag = f"🔴 已超 {budget['tier2_budget_pct']}% · 降智至 {budget['tier2_downgrade_model']}"
@@ -990,7 +1022,7 @@ def format_qq_billing_report(
             status_tag = "正常"
         lines.append(f"• 预算控制：{' / '.join(b_parts)}｜状态：{status_tag}")
     else:
-        lines.append(f"• 预算控制：未设上限（私聊发 /预算 2 可设每日 $2 上限）")
+        lines.append(f"• 预算控制：未设上限（私聊发 /总预算 280 可设总上限）")
 
     # Top models (today or 7d)
     if data["by_model"]:
@@ -1011,7 +1043,7 @@ def format_qq_billing_report(
         lines.append(f"• {label}：" + "、".join(c_items))
 
     if kind == "summary":
-        lines.append("💡 指令：/账单 查费用｜/预算 2 设日上限$2（0=取消）｜WebUI「用量与计费」可改单价与日报时间")
+        lines.append("💡 指令：/账单 查费用｜/总预算 280 设总上限$280（0=取消）｜/预算 /月预算｜WebUI「用量与计费」可细调")
     return "\n".join(lines)
 
 
@@ -1091,12 +1123,14 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
         # 1. Budget threshold alerts (80%, 100%, and Tier-2 e.g. 200%)
         daily_cap = float(cfg["daily_budget_usd"])
         monthly_cap = float(cfg["monthly_budget_usd"])
+        total_cap = float(cfg.get("total_budget_usd") or 0.0)
         warn_pct = int(cfg.get("alert_threshold_pct") or 80)
         tier2_pct = int(cfg.get("tier2_budget_pct") or 0)
         tier2_model = str(cfg.get("tier2_downgrade_model") or "gemini-3.5-flash-lite")
 
-        if daily_cap > 0 or monthly_cap > 0:
-            today_usd, month_usd = _get_today_month_usd_cached()
+        if daily_cap > 0 or monthly_cap > 0 or total_cap > 0:
+            today_usd, month_usd, all_time_usd = _get_spend_usd_cached()
+            total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
             alert_msgs: List[str] = []
 
             if daily_cap > 0:
@@ -1149,6 +1183,33 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
                         f"⚠️ 哈基米 API 月预算提醒：本月花费 {format_usd(month_usd)} 已达月上限 {format_usd(monthly_cap)} 的 {mpct:.0f}%。"
                     )
                     alerts_sent["monthly_80"] = month_key
+                    state_dirty = True
+
+            if total_cap > 0:
+                tpct = total_usd / total_cap * 100.0
+                total_key = f"{total_cap:.2f}"
+                if tier2_pct > 0 and tpct >= tier2_pct and alerts_sent.get("total_200") != total_key:
+                    alert_msgs.append(
+                        f"🔴 哈基米 API 总预算二级触发：累计花费 {format_usd(total_usd)}（约 {format_cny(total_usd * cfg['usd_to_cny'])}）"
+                        f"已达总上限 {format_usd(total_cap)} 的 {tpct:.0f}%（≥{tier2_pct}%），群聊已切换为 {tier2_model}！"
+                    )
+                    alerts_sent["total_200"] = total_key
+                    alerts_sent["total_100"] = total_key
+                    alerts_sent["total_80"] = total_key
+                    state_dirty = True
+                elif tpct >= 100.0 and alerts_sent.get("total_100") != total_key:
+                    alert_msgs.append(
+                        f"🚨 哈基米 API 总预算告警：累计花费 {format_usd(total_usd)}（约 {format_cny(total_usd * cfg['usd_to_cny'])}）"
+                        f"已达总上限 {format_usd(total_cap)}！当前策略：{ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}。"
+                    )
+                    alerts_sent["total_100"] = total_key
+                    alerts_sent["total_80"] = total_key
+                    state_dirty = True
+                elif warn_pct > 0 and tpct >= warn_pct and alerts_sent.get("total_80") != total_key:
+                    alert_msgs.append(
+                        f"⚠️ 哈基米 API 总预算提醒：累计花费 {format_usd(total_usd)} 已达总上限 {format_usd(total_cap)} 的 {tpct:.0f}%。"
+                    )
+                    alerts_sent["total_80"] = total_key
                     state_dirty = True
 
             if alert_msgs:

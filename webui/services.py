@@ -1074,6 +1074,17 @@ def control_napcat_container(action):
     if act not in ("start", "stop", "restart"):
         raise ServiceError(f"不支持的 NapCat 容器操作：{action}", status_code=400)
 
+    env_cfg = stores.parse_bot_env()
+    onebot_dir = (os.environ.get("ONEBOT_CLIENT_DIR") or env_cfg.get("ONEBOT_CLIENT_DIR") or "").strip()
+    if not shutil.which("docker"):
+        if onebot_dir:
+            raise ServiceError(
+                "当前使用的是本地 OneBot 协议端（ONEBOT_CLIENT_DIR），非 Docker NapCat 容器；"
+                "请通过「一键启动全部.bat / 一键关闭全部.bat」或协议端自身窗口启停。",
+                status_code=400,
+            )
+        raise ServiceError("未检测到 Docker 命令，请先安装并启动 Docker Desktop 后再操作容器。", status_code=400)
+
     env = bot_env.build_subprocess_env()
     cflags = bot_env.subprocess_creationflags()
 

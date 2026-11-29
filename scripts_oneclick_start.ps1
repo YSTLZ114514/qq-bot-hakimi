@@ -62,12 +62,23 @@ Set-Location $ProjectDir
 # 3. 启动机器人核心后台服务 (ws-guard + cc-connect)
 Write-Host '[3/4] 启动机器人后台服务 (ws-guard + cc-connect)...' -ForegroundColor Yellow
 & $PyExe (Join-Path $ProjectDir 'bot_runner.py') start-bg
+$startBgCode = $LASTEXITCODE
 
 # 4. 启动并打开 Web 控制台
 Write-Host '[4/4] 启动并打开 Web 控制台 (http://127.0.0.1:8765)...' -ForegroundColor Yellow
 & $PyExe (Join-Path $ProjectDir 'bot_runner.py') webui open
+$webuiCode = $LASTEXITCODE
 
 Write-Host ''
+if ($startBgCode -ne 0 -or $webuiCode -ne 0) {
+    Write-Host '========================================================' -ForegroundColor Red
+    Write-Host "  启动过程中发生异常 (start-bg=$startBgCode, webui=$webuiCode)" -ForegroundColor Red
+    Write-Host '  请查看上方日志或运行 6-查看运行状态与诊断.bat 排查。' -ForegroundColor Yellow
+    Write-Host '========================================================' -ForegroundColor Red
+    Read-Host '按回车键关闭窗口'
+    exit 1
+}
+
 Write-Host '========================================================' -ForegroundColor Green
 Write-Host '  全部启动完成！本窗口 4 秒后自动关闭...' -ForegroundColor Green
 Write-Host '========================================================' -ForegroundColor Green

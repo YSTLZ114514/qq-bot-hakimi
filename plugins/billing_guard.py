@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 from typing import Any, Dict, List
 
 _SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -112,52 +113,58 @@ class BillingGuardPlugin(BotPlugin):
             text = _extract_plain_text(event)
             if text:
                 if _QUERY_CMD_RE.match(text):
-                    try:
-                        gmap = billing._fetch_group_map_via_napcat(_napcat_post)
-                        report = billing.format_qq_billing_report(kind="summary", group_map=gmap)
-                        _napcat_post("/send_private_msg", {"user_id": int(uid), "message": report})
-                        sys.stderr.write(f"[billing] admin={uid} queried /账单 (0-token)\n")
-                        sys.stderr.flush()
-                        return {"drop": True}
-                    except Exception as exc:
-                        sys.stderr.write(f"[billing] /账单 error: {exc}\n")
-                        sys.stderr.flush()
+                    def _bg_bill(target_uid: str):
+                        try:
+                            gmap = billing._fetch_group_map_via_napcat(_napcat_post)
+                            report = billing.format_qq_billing_report(kind="summary", group_map=gmap)
+                            _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": report})
+                            sys.stderr.write(f"[billing] admin={target_uid} queried /账单 (0-token)\n")
+                            sys.stderr.flush()
+                        except Exception as exc:
+                            sys.stderr.write(f"[billing] /账单 error: {exc}\n")
+                            sys.stderr.flush()
+                    threading.Thread(target=_bg_bill, args=(uid,), daemon=True).start()
+                    return {"drop": True}
 
                 m_day = _DAILY_BUDGET_RE.match(text)
                 if m_day:
-                    try:
-                        val = round(float(m_day.group(1)), 4)
-                        cfg = billing.save_config({"daily_budget_usd": val})
-                        msg = (
-                            f"✅ 已设置每日 API 预算上限为 {billing.format_usd(val)}"
-                            f"（约 {billing.format_cny(val * cfg['usd_to_cny'])}），"
-                            f"超额策略：{billing.ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}。"
-                            if val > 0
-                            else "✅ 已取消每日 API 预算上限。"
-                        )
-                        _napcat_post("/send_private_msg", {"user_id": int(uid), "message": msg})
-                        return {"drop": True}
-                    except Exception as exc:
-                        sys.stderr.write(f"[billing] /预算 error: {exc}\n")
-                        sys.stderr.flush()
+                    val = round(float(m_day.group(1)), 4)
+                    def _bg_day(target_uid: str, v: float):
+                        try:
+                            cfg = billing.save_config({"daily_budget_usd": v})
+                            msg = (
+                                f"✅ 已设置每日 API 预算上限为 {billing.format_usd(v)}"
+                                f"（约 {billing.format_cny(v * cfg['usd_to_cny'])}），"
+                                f"超额策略：{billing.ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}"
+                                if v > 0
+                                else "✅ 已取消每日 API 预算上限"
+                            )
+                            _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": msg})
+                        except Exception as exc:
+                            sys.stderr.write(f"[billing] /预算 error: {exc}\n")
+                            sys.stderr.flush()
+                    threading.Thread(target=_bg_day, args=(uid, val), daemon=True).start()
+                    return {"drop": True}
 
                 m_mon = _MONTHLY_BUDGET_RE.match(text)
                 if m_mon:
-                    try:
-                        val = round(float(m_mon.group(1)), 4)
-                        cfg = billing.save_config({"monthly_budget_usd": val})
-                        msg = (
-                            f"✅ 已设置每月 API 预算上限为 {billing.format_usd(val)}"
-                            f"（约 {billing.format_cny(val * cfg['usd_to_cny'])}），"
-                            f"超额策略：{billing.ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}。"
-                            if val > 0
-                            else "✅ 已取消每月 API 预算上限。"
-                        )
-                        _napcat_post("/send_private_msg", {"user_id": int(uid), "message": msg})
-                        return {"drop": True}
-                    except Exception as exc:
-                        sys.stderr.write(f"[billing] /月预算 error: {exc}\n")
-                        sys.stderr.flush()
+                    val = round(float(m_mon.group(1)), 4)
+                    def _bg_mon(target_uid: str, v: float):
+                        try:
+                            cfg = billing.save_config({"monthly_budget_usd": v})
+                            msg = (
+                                f"✅ 已设置每月 API 预算上限为 {billing.format_usd(v)}"
+                                f"（约 {billing.format_cny(v * cfg['usd_to_cny'])}），"
+                                f"超额策略：{billing.ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}"
+                                if v > 0
+                                else "✅ 已取消每月 API 预算上限"
+                            )
+                            _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": msg})
+                        except Exception as exc:
+                            sys.stderr.write(f"[billing] /月预算 error: {exc}\n")
+                            sys.stderr.flush()
+                    threading.Thread(target=_bg_mon, args=(uid, val), daemon=True).start()
+                    return {"drop": True}
 
         # 2. Enforce budget pause for non-admin messages at gateway (0 Token)
         if not is_admin and bool(settings.get("enforce_budget_pause", True)):

@@ -121,8 +121,8 @@ export async function mount(container, ctx) {
           </div>
           <div class="kpi">
             <span class="kpi-label">主动向主人分享/惦记</span>
-            <span class="kpi-value" style="font-size:20px;">${cfg.owner_share_enabled ? `${Number(st.owner_share_count_today || 0)} / ${Number(cfg.owner_share_daily_max || 2)} 次` : '已关闭'}</span>
-            <span class="kpi-sub">间隔 ≥${Number(cfg.owner_share_min_gap_hours || 4)}h · 勿扰 ${escapeHtml(cfg.quiet_start)}–${escapeHtml(cfg.quiet_end)}</span>
+            <span class="kpi-value" style="font-size:20px;">${cfg.owner_share_enabled ? `${Number(st.owner_share_count_today || 0)} / ${Number(cfg.owner_share_daily_max ?? 1)} 次` : '已关闭'}</span>
+            <span class="kpi-sub">间隔 ≥${Number(cfg.owner_share_min_gap_hours ?? 8)}h · 勿扰 ${escapeHtml(cfg.quiet_start)}–${escapeHtml(cfg.quiet_end)}</span>
           </div>
           <div class="kpi">
             <span class="kpi-label">每日小日记</span>
@@ -556,8 +556,8 @@ export async function mount(container, ctx) {
         closure_enabled: Boolean(form.querySelector('[name="closure_enabled"]')?.checked),
         slang_enabled: Boolean(form.querySelector('[name="slang_enabled"]')?.checked),
         owner_share_enabled: Boolean(form.querySelector('[name="owner_share_enabled"]')?.checked),
-        owner_share_daily_max: Number(fd.get('owner_share_daily_max') || 2),
-        owner_share_min_gap_hours: Number(fd.get('owner_share_min_gap_hours') || 4),
+        owner_share_daily_max: Number(fd.get('owner_share_daily_max') ?? 1),
+        owner_share_min_gap_hours: Number(fd.get('owner_share_min_gap_hours') || 8),
         quiet_start: String(fd.get('quiet_start') || '00:30'),
         quiet_end: String(fd.get('quiet_end') || '08:00'),
       };

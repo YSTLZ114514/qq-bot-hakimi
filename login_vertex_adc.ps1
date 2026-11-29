@@ -19,6 +19,16 @@ if (Test-Path $envFile) {
 }
 if (-not $ProjectId -or $ProjectId -like '<*' -or $ProjectId -like 'your-*') {
     $ProjectId = (Read-Host "请输入你的 Google Cloud 项目 ID (VERTEX_PROJECT_ID)").Trim()
+    if ($ProjectId -and (Test-Path $envFile)) {
+        $rawEnv = Get-Content $envFile -Raw -Encoding UTF8
+        if ($rawEnv -match '(?m)^\s*VERTEX_PROJECT_ID\s*=.*$') {
+            $rawEnv = [regex]::Replace($rawEnv, '(?m)^\s*VERTEX_PROJECT_ID\s*=.*$', "VERTEX_PROJECT_ID=$ProjectId")
+        } else {
+            $rawEnv = $rawEnv.TrimEnd() + "`nVERTEX_PROJECT_ID=$ProjectId`n"
+        }
+        Set-Content -Path $envFile -Value $rawEnv -Encoding UTF8 -NoNewline
+        Write-Host "[OK] 已将 VERTEX_PROJECT_ID=$ProjectId 写入 bot.env" -ForegroundColor Green
+    }
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan

@@ -750,12 +750,21 @@ def _ensure_schema(conn: sqlite3.Connection, retries: int = 5) -> None:
             if not get_meta(conn, "mig:index_archived_memories"):
                 missing = conn.execute(
                     "SELECT id, scope, owner_uid, group_id, text, keywords_json FROM memories AS m "
-                    "WHERE status = 'archived' AND id NOT IN "
+                    "WHERE status IN ('archived', 'ended') AND id NOT IN "
                     "(SELECT mem_id FROM memories_fts WHERE mem_id IS NOT NULL)"
                 ).fetchall()
                 for row in missing:
                     sync_memory_fts(conn, *row)
                 set_meta(conn, "mig:index_archived_memories", "1")
+            if not get_meta(conn, "mig:index_ended_memories"):
+                missing_ended = conn.execute(
+                    "SELECT id, scope, owner_uid, group_id, text, keywords_json FROM memories AS m "
+                    "WHERE status = 'ended' AND id NOT IN "
+                    "(SELECT mem_id FROM memories_fts WHERE mem_id IS NOT NULL)"
+                ).fetchall()
+                for row in missing_ended:
+                    sync_memory_fts(conn, *row)
+                set_meta(conn, "mig:index_ended_memories", "1")
             if started:
                 conn.execute("COMMIT")
             return
@@ -909,8 +918,6 @@ def close_connections(db_path: str | None = None) -> None:
                 conn.close()
             except sqlite3.Error:
                 pass
-    with _INIT_LOCK:
-        _INIT_PATHS.clear()
 
 
 @contextlib.contextmanager

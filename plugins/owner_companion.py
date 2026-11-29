@@ -122,13 +122,15 @@ class OwnerCompanionPlugin(BotPlugin):
             return {"drop": True}
 
         if _CMD_DIARY_VIEW_RE.match(text):
-            diaries = companion.load_diaries()
-            if diaries:
-                d0 = diaries[0]
-                msg = f"📔 {d0.get('title', '小日记')}（{d0.get('created_at', '')}）\n{d0.get('content', '')}\n\n💡 发 /写日记 立刻写一篇今天的"
-            else:
-                msg = "还没有日记呢，发 /写日记 我现在就写一篇喵~"
-            _napcat_post("/send_private_msg", {"user_id": int(uid), "message": msg})
+            def _bg_view(target_uid: str):
+                diaries = companion.load_diaries()
+                if diaries:
+                    d0 = diaries[0]
+                    msg = f"📔 {d0.get('title', '小日记')}（{d0.get('created_at', '')}）\n{d0.get('content', '')}\n\n💡 发 /写日记 立刻写一篇今天的"
+                else:
+                    msg = "还没有日记呢，发 /写日记 我现在就写一篇喵~"
+                _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": msg})
+            threading.Thread(target=_bg_view, args=(uid,), daemon=True).start()
             return {"drop": True}
 
         if _CMD_DIARY_WRITE_RE.match(text):
@@ -144,22 +146,27 @@ class OwnerCompanionPlugin(BotPlugin):
             return {"drop": True}
 
         if _CMD_SLANG_LIST_RE.match(text):
-            items = companion.load_slang()
-            lines = [f"📖 群聊黑话词典（共 {len(items)} 条）："]
-            for it in items[:15]:
-                lines.append(f"• {it['term']}：{it['meaning']}")
-            lines.append("💡 发 /学黑话 词=含义 可随时教我新梗，或在 WebUI「陪伴与 B 站」管理")
-            _napcat_post("/send_private_msg", {"user_id": int(uid), "message": "\n".join(lines)})
+            def _bg_slang(target_uid: str):
+                items = companion.load_slang()
+                lines = [f"📖 群聊黑话词典（共 {len(items)} 条）："]
+                for it in items[:15]:
+                    lines.append(f"• {it['term']}：{it['meaning']}")
+                lines.append("💡 发 /学黑话 词=含义 可随时教我新梗，或在 WebUI「陪伴与 B 站」管理")
+                _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": "\n".join(lines)})
+            threading.Thread(target=_bg_slang, args=(uid,), daemon=True).start()
             return {"drop": True}
 
         m_add = _CMD_SLANG_ADD_RE.match(text)
         if m_add:
-            try:
-                entry = companion.add_slang(m_add.group(1), m_add.group(2))
-                msg = f"✅ 记住新黑话啦：{entry['term']} = {entry['meaning']} 喵~"
-            except Exception as exc:
-                msg = f"没记住：{exc}"
-            _napcat_post("/send_private_msg", {"user_id": int(uid), "message": msg})
+            term_s, meaning_s = m_add.group(1), m_add.group(2)
+            def _bg_add(target_uid: str, t: str, m: str):
+                try:
+                    entry = companion.add_slang(t, m)
+                    msg = f"✅ 记住新黑话啦：{entry['term']} = {entry['meaning']} 喵~"
+                except Exception as exc:
+                    msg = f"没记住：{exc}"
+                _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": msg})
+            threading.Thread(target=_bg_add, args=(uid, term_s, meaning_s), daemon=True).start()
             return {"drop": True}
 
         if _CMD_BILI_FOOTPRINTS_RE.match(text):

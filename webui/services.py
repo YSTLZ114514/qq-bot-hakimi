@@ -1555,7 +1555,14 @@ def send_session_message(payload):
 
     session_key = str(payload.get("session_key") or "").strip()
     chat_type = str(payload.get("chat_type") or payload.get("target_type") or "").strip().lower()
-    target_id = str(payload.get("target_id") or payload.get("group_id") or payload.get("user_id") or "").strip()
+    raw_gid = str(payload.get("group_id") or "").strip()
+    raw_uid = str(payload.get("user_id") or "").strip()
+    target_id = str(payload.get("target_id") or raw_gid or raw_uid or "").strip()
+    if not chat_type:
+        if raw_gid:
+            chat_type = "group"
+        elif raw_uid:
+            chat_type = "private"
     channel = str(payload.get("channel") or payload.get("via") or payload.get("mode") or "cc-connect").strip().lower()
 
     if not session_key and target_id:

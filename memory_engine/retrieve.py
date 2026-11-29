@@ -400,6 +400,15 @@ def _build_fts_query_from_terms(
     _push(sorted(q_proper, key=lambda x: (-len(x), x)))
     _push(sorted(q_ascii, key=lambda x: (-len(x), x)))
     _push(sorted(q_cjk_segs, key=lambda x: (-len(x), x)))
+    # Preserve natural appearance order of CJK bigrams from segments instead of sorting by Unicode codepoint
+    ordered_bigrams: list[str] = []
+    for seg in q_cjk_segs:
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if bg in q_cjk_bigrams:
+                ordered_bigrams.append(bg)
+    if ordered_bigrams:
+        _push(ordered_bigrams)
     _push(sorted(q_cjk_bigrams))
 
     if not ordered:
@@ -419,6 +428,9 @@ def _is_trivial_from_terms(
     if tokenizer.TRIVIAL_MSG_RE.match(query_str):
         return True
     if not (q_ascii or q_cjk_bigrams or q_proper):
+        # Do not skip pure date/time queries like "12月25日" or "最近3天" that Channel D can resolve
+        if _RECENT_NDAYS_RE.search(query_str) or tokenizer.extract_time_clues(query_str):
+            return False
         return True
     return False
 

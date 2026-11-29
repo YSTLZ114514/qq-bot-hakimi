@@ -234,10 +234,11 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         if not host or host not in allowed:
             self._send_error_json("拒绝访问：非法的 Host 请求头", status_code=HTTPStatus.FORBIDDEN)
             return None
-        if port is not None and srv_port is not None and port != srv_port:
+        eff_port = port if port is not None else 80
+        if srv_port is not None and eff_port != srv_port:
             self._send_error_json("拒绝访问：Host 端口不匹配", status_code=HTTPStatus.FORBIDDEN)
             return None
-        return host, port, allowed, srv_port
+        return host, eff_port, allowed, srv_port
 
     def _validate_csrf(self, method, path, host_info):
         """Protect mutating /api/* endpoints from cross-origin & simple-request CSRF."""
@@ -253,11 +254,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             if not parsed:
                 self._send_error_json("拒绝跨站请求（非法 Origin）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            _, orig_host, orig_port = parsed
+            orig_scheme, orig_host, orig_port = parsed
+            eff_orig_port = orig_port if orig_port is not None else (443 if orig_scheme == "https" else 80)
             if orig_host not in allowed_hosts and orig_host != req_host:
                 self._send_error_json("拒绝跨站请求（Origin 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            if orig_port is not None and srv_port is not None and orig_port != srv_port:
+            if srv_port is not None and eff_orig_port != srv_port:
                 self._send_error_json("拒绝跨站请求（Origin 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
         elif referer is not None and referer.strip():
@@ -265,11 +267,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             if not parsed:
                 self._send_error_json("拒绝跨站请求（非法 Referer）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            _, ref_host, ref_port = parsed
+            ref_scheme, ref_host, ref_port = parsed
+            eff_ref_port = ref_port if ref_port is not None else (443 if ref_scheme == "https" else 80)
             if ref_host not in allowed_hosts and ref_host != req_host:
                 self._send_error_json("拒绝跨站请求（Referer 不在允许列表）", status_code=HTTPStatus.FORBIDDEN)
                 return False
-            if ref_port is not None and srv_port is not None and ref_port != srv_port:
+            if srv_port is not None and eff_ref_port != srv_port:
                 self._send_error_json("拒绝跨站请求（Referer 端口不匹配）", status_code=HTTPStatus.FORBIDDEN)
                 return False
 
@@ -338,6 +341,8 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status_code, payload)
 
     def _read_json_body(self, allow_empty=False):
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            raise stores.StoreError("暂不支持 Transfer-Encoding 分块请求体，请携带 Content-Length", status_code=411)
         raw_len = self.headers.get("Content-Length")
         if raw_len is None or raw_len.strip() == "":
             if allow_empty:
@@ -397,6 +402,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _handle_log_stream(self, qs):
+        self.close_connection = True
         source = (qs.get("source", ["all"])[0] or "all").strip().lower()
         if source not in ("all", "cc-connect", "ws-guard"):
             source = "all"
@@ -528,6 +534,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
 
     def _begin_sse(self):
+        self.close_connection = True
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -551,6 +558,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self._write_sse_raw(": connected\n\n")
             while not _SHUTDOWN_EVENT.is_set():
                 upstream = None
+                got_eof = False
                 try:
                     upstream = napcat_api.open_sse("/api/base/GetSysStatusRealTime", timeout=15.0)
                     while not _SHUTDOWN_EVENT.is_set():
@@ -560,6 +568,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             self._write_sse_raw(": ping\n\n")
                             continue
                         if not raw_line:
+                            got_eof = True
                             break
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line.startswith("data:"):
@@ -567,15 +576,17 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                         payload_str = line[5:].strip()
                         if not payload_str:
                             continue
+                        norm = None
                         try:
                             parsed = json.loads(payload_str)
                             if isinstance(parsed, dict):
                                 norm = napcat_api._normalize_sys_status(parsed)
                                 napcat_api.update_sys_status_cache(parsed)
-                                self._write_sse_raw(f"data: {json.dumps(norm, ensure_ascii=False)}\n\n")
                         except Exception:
                             continue
-                except (BrokenPipeError, ConnectionResetError):
+                        if norm is not None:
+                            self._write_sse_raw(f"data: {json.dumps(norm, ensure_ascii=False)}\n\n")
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
                 except Exception as e:
                     err_payload = json.dumps({"error": str(e)}, ensure_ascii=False)
@@ -591,7 +602,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             upstream.close()
                         except Exception:
                             pass
-        except (BrokenPipeError, ConnectionResetError, OSError):
+                if got_eof and not _SHUTDOWN_EVENT.is_set():
+                    for _ in range(5):
+                        if _SHUTDOWN_EVENT.is_set():
+                            return
+                        time.sleep(0.3)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
 
     def _handle_napcat_log_stream(self):
@@ -603,6 +619,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
             self._write_sse_raw(": connected\n\n")
             while not _SHUTDOWN_EVENT.is_set():
                 upstream = None
+                got_eof = False
                 try:
                     upstream = napcat_api.open_sse("/api/Log/GetLogRealTime", timeout=15.0)
                     while not _SHUTDOWN_EVENT.is_set():
@@ -612,6 +629,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             self._write_sse_raw(": ping\n\n")
                             continue
                         if not raw_line:
+                            got_eof = True
                             break
                         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                         if not line.startswith("data:"):
@@ -632,7 +650,7 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             "text": clean_msg,
                         }
                         self._write_sse_raw(f"data: {json.dumps(entry, ensure_ascii=False)}\n\n")
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
                 except Exception as e:
                     err_payload = json.dumps({"error": str(e)}, ensure_ascii=False)
@@ -647,7 +665,12 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                             upstream.close()
                         except Exception:
                             pass
-        except (BrokenPipeError, ConnectionResetError, OSError):
+                if got_eof and not _SHUTDOWN_EVENT.is_set():
+                    for _ in range(5):
+                        if _SHUTDOWN_EVENT.is_set():
+                            return
+                        time.sleep(0.3)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
 
     # ------------------------------------------------------------------
@@ -1238,6 +1261,8 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
 
             if method == "PUT" and path == "/api/persona/gemini":
                 body = self._read_json_body()
+                if not isinstance(body, dict):
+                    return self._send_error_json("请求体必须是 JSON 对象", status_code=HTTPStatus.BAD_REQUEST)
                 content = body.get("content")
                 create_backup = bool(body.get("create_backup", body.get("backup", True)))
                 sync_sandbox = bool(body.get("sync_sandbox", True))
@@ -1247,6 +1272,8 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
 
             if method == "PUT" and path == "/api/persona/character-card":
                 body = self._read_json_body()
+                if not isinstance(body, dict):
+                    return self._send_error_json("请求体必须是 JSON 对象", status_code=HTTPStatus.BAD_REQUEST)
                 content = body.get("content")
                 create_backup = bool(body.get("create_backup", body.get("backup", True)))
                 return self._send_ok(stores.save_character_card(content, create_backup=create_backup))

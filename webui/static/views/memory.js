@@ -13,7 +13,7 @@ import {
 } from '../api.js';
 
 const USER_FACT_CATS = ['喜好', '生活', '事件', '性格', '技术', '身份', '关系', '其他'];
-const GROUP_ITEM_CATS = ['事件', '共识', '群规', '梗', '活动', '喜好', '技术', '其他'];
+const GROUP_ITEM_CATS = ['群事件', '事件', '共识', '群规', '梗', '活动', '喜好', '技术', '其他'];
 
 function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj ?? {}));

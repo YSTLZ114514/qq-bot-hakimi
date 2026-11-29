@@ -19,12 +19,17 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-# 定位项目根目录（本脚本位于 <项目根目录>\installer\install.ps1）
+# 定位项目根目录（兼容 <项目根目录>\installer\install.ps1 与 <项目根目录>\installer\windows\scripts\install.ps1）
 $ProjectDir = Split-Path -Parent $PSScriptRoot
-if (-not (Test-Path (Join-Path $ProjectDir "setup_wizard.py"))) {
-    if (Test-Path (Join-Path $PSScriptRoot "setup_wizard.py")) {
-        $ProjectDir = $PSScriptRoot
+$probe = $PSScriptRoot
+for ($i = 0; $i -lt 5; $i++) {
+    if ($probe -and (Test-Path (Join-Path $probe "setup_wizard.py"))) {
+        $ProjectDir = $probe
+        break
     }
+    $parent = Split-Path -Parent $probe
+    if (-not $parent -or $parent -eq $probe) { break }
+    $probe = $parent
 }
 
 function Write-Info([string]$Msg) { Write-Host "[信息] $Msg" -ForegroundColor Cyan }

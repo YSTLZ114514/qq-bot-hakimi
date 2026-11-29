@@ -590,6 +590,8 @@ def _http_post_gemini(
             )
             headers["Authorization"] = f"Bearer {bearer_token}"
             headers["x-goog-user-project"] = project_id
+        elif bearer_token and not project_id and not api_key:
+            return 400, None, "Vertex AI OAuth 凭证已就绪，但未配置 VERTEX_PROJECT_ID（请在 bot.env 中填写你的 Google Cloud 项目 ID）"
         else:
             url = f"{base_url.rstrip('/')}/v1/publishers/google/models/{quoted_model}:generateContent"
             headers["x-goog-api-key"] = api_key
@@ -623,6 +625,11 @@ def _http_post_gemini(
             err_body = exc.read().decode("utf-8", errors="replace")
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         msg = err_body[:400] if err_body else str(exc)
         return int(exc.code), None, msg
     except urllib.error.URLError as exc:

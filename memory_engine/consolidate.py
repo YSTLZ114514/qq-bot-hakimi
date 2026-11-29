@@ -1936,7 +1936,11 @@ def apply_consolidation_result(
                 continue
 
             # If new_text is identical (or practically identical) to the target itself -> treat as reinforce
-            if new_text == live["text"] or tokenizer.text_similarity(new_text, live["text"]) >= 0.98:
+            # Guard against factual substitutions (e.g. changing a single number/date/year in a long string)
+            if new_text == live["text"] or (
+                tokenizer.text_similarity(new_text, live["text"]) >= 0.98
+                and not quality_gate._has_factual_substitution(new_text, live["text"])
+            ):
                 if live["id"] in reinforced_ids:
                     continue
                 updated = _reinforce_memory_row(

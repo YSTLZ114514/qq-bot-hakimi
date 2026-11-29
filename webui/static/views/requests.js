@@ -1100,28 +1100,38 @@ export async function mount(container, ctx = {}) {
     batchBusy = true;
     updateBatchButtons();
     try {
-      const res = await apiPost('/api/group-requests/batch', {
-        ids: pendingItems.map((it) => it.id),
-        action: 'approve',
-        reason: '',
-      });
+      const allIds = pendingItems.map((it) => it.id);
+      const CHUNK_SIZE = 50;
+      let totalSucc = 0;
+      let totalFail = 0;
+      let lastRes = null;
+      for (let i = 0; i < allIds.length; i += CHUNK_SIZE) {
+        if (destroyed) return;
+        const chunk = allIds.slice(i, i + CHUNK_SIZE);
+        const res = await apiPost('/api/group-requests/batch', {
+          ids: chunk,
+          action: 'approve',
+          reason: '',
+        });
+        lastRes = res;
+        totalSucc += Number(res?.succeeded ?? 0);
+        totalFail += Number(res?.failed ?? 0);
+      }
       if (destroyed) return;
-      if (res?.counts) {
+      if (lastRes?.counts) {
         counts = {
-          pending: Number(res.counts.pending || 0),
-          approved: Number(res.counts.approved || 0),
-          rejected: Number(res.counts.rejected || 0),
-          failed: Number(res.counts.failed || 0),
-          total: Number(res.counts.total || 0),
+          pending: Number(lastRes.counts.pending || 0),
+          approved: Number(lastRes.counts.approved || 0),
+          rejected: Number(lastRes.counts.rejected || 0),
+          failed: Number(lastRes.counts.failed || 0),
+          total: Number(lastRes.counts.total || 0),
         };
       }
-      const succ = Number(res?.succeeded ?? 0);
-      const fail = Number(res?.failed ?? 0);
       showToast(
-        fail > 0
-          ? `批量处理完成：成功 ${succ} 条，失败 ${fail} 条`
-          : `已批量同意 ${succ || pendingItems.length} 条申请`,
-        fail > 0 ? 'warning' : 'success',
+        totalFail > 0
+          ? `批量处理完成：成功 ${totalSucc} 条，失败 ${totalFail} 条`
+          : `已批量同意 ${totalSucc || pendingItems.length} 条申请`,
+        totalFail > 0 ? 'warning' : 'success',
       );
       await fetchList({ silent: true });
       ctx?.refreshGlobalStatus?.({ silent: true, force: true });

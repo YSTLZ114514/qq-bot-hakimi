@@ -63,8 +63,11 @@ ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 # Matches [[QQ:action key=value key2="quoted value"]]
 DIRECTIVE_RE = re.compile(r"\[\[\s*QQ\s*:\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*([^\]]*)\]\]")
 ARG_TOKEN_RE = onebot_common.ARG_TOKEN_RE
-# Neutralize user-typed [[QQ:...]] in inbound prompt/history
-INBOUND_DIRECTIVE_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
+# Neutralize user-typed [[QQ:...]] and plugin directives in inbound prompt/history
+INBOUND_DIRECTIVE_RE = re.compile(
+    r"\[\[\s*(?=(?:QQ\s*:|IGNORE\b|UNIGNORE\b|MEME\s*[:=]))",
+    re.IGNORECASE,
+)
 # Raw CQ code pattern
 CQ_CODE_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
 

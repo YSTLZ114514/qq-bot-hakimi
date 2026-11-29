@@ -1070,6 +1070,12 @@ def send_manual_report(napcat_call: Callable[..., Any], kind: str = "daily") -> 
 
 def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, Any]:
     """Run periodic budget threshold alerts and scheduled daily report (called by ws-guard)."""
+    try:
+        import bot_plugins
+        if not bot_plugins.is_enabled("billing_guard"):
+            return {"actions": []}
+    except Exception:
+        pass
     cfg = load_config()
     now = time.time()
     dt_now = datetime.datetime.fromtimestamp(now)

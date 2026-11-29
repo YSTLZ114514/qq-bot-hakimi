@@ -233,7 +233,8 @@ def _load_forbidden_strings():
         try:
             conn = sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True)
             for sql in (
-                "SELECT DISTINCT group_id FROM groups",
+                "SELECT DISTINCT group_id FROM group_meta",
+                "SELECT DISTINCT chat_key FROM raw_messages",
                 "SELECT DISTINCT entity_id FROM profiles",
                 "SELECT DISTINCT owner_uid FROM memories",
                 "SELECT DISTINCT scope FROM memories",
@@ -561,6 +562,34 @@ def _stage_windows(stage_root, win_bin):
             if os.path.isfile(src) and name != ".DS_Store":
                 _copy_file(src, os.path.join(stage_root, "installer", name))
 
+    # Extra Windows convenience launchers / auth scripts maintained at repo root
+    for extra_name in (
+        "0-输入Gemini_API_Key.bat",
+        "0-登录Google云凭证(ADC).bat",
+        "一键启动全部.bat",
+        "一键关闭全部.bat",
+        "scripts_oneclick_start.ps1",
+        "scripts_oneclick_stop.ps1",
+        "login_vertex_adc.ps1",
+    ):
+        src = os.path.join(PROJECT_DIR, extra_name)
+        dst = os.path.join(stage_root, extra_name)
+        if os.path.isfile(src) and not os.path.exists(dst):
+            _copy_file(src, dst)
+            # Ensure staged Windows scripts satisfy CRLF & BOM rules
+            ext = os.path.splitext(extra_name)[1].lower()
+            with open(dst, "rb") as rf:
+                raw_b = rf.read()
+            text_s = raw_b.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+            if ext == ".bat":
+                out_b = text_s.encode("utf-8")
+            elif ext == ".ps1":
+                out_b = b"\xef\xbb\xbf" + text_s.encode("utf-8")
+            else:
+                out_b = raw_b
+            with open(dst, "wb") as wf:
+                wf.write(out_b)
+
 
 def audit_staged_package(stage_root, platform_name):
     """Fail build immediately if any secret, personal artifact, or encoding bug is found."""
@@ -615,9 +644,10 @@ def audit_staged_package(stage_root, platform_name):
             if platform_name == "macos" and ext in (".command", ".sh"):
                 if b"\r\n" in raw:
                     errors.append(f"[macos] shell 脚本不能包含 CRLF: {rel}")
-                st_mode = os.stat(fpath).st_mode
-                if not (st_mode & stat.S_IXUSR):
-                    errors.append(f"[macos] 脚本缺少可执行权限 +x: {rel}")
+                if os.name != "nt":
+                    st_mode = os.stat(fpath).st_mode
+                    if not (st_mode & stat.S_IXUSR):
+                        errors.append(f"[macos] 脚本缺少可执行权限 +x: {rel}")
 
             # Scan text for forbidden personal strings
             try:
@@ -666,7 +696,12 @@ def create_zip_archive(stage_parent, folder_name, out_zip, preserve_unix_perms=F
                     zi.flag_bits |= 0x800
                 if preserve_unix_perms:
                     zi.create_system = 3  # Unix
-                    zi.external_attr = (st.st_mode & 0xFFFF) << 16
+                    if os.name == "nt":
+                        is_exec = arcname.endswith((".sh", ".command", "/.tools/cc-connect"))
+                        unix_mode = (stat.S_IFREG | (0o755 if is_exec else 0o644))
+                    else:
+                        unix_mode = st.st_mode & 0xFFFF
+                    zi.external_attr = unix_mode << 16
                 else:
                     zi.create_system = 0  # DOS/Windows
                     zi.external_attr = 0x20  # Archive attribute

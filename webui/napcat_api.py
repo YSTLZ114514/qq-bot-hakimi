@@ -344,21 +344,33 @@ def open_sse(path: str, timeout: float = 15.0):
     """Open an authenticated upstream SSE response stream from NapCat WebUI."""
     meta = _get_meta()
     base = _base_url(meta)
-    cred, auth_meta = get_credential(force=False, timeout=2.5)
-    if not cred:
-        raise RuntimeError(auth_meta.get("error") or "NapCat WebUI 未鉴权")
-
     url = f"{base}{path}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Authorization": f"Bearer {cred}",
-            "Accept": "text/event-stream",
-            "Cache-Control": "no-cache",
-        },
-        method="GET",
-    )
-    return urllib.request.urlopen(req, timeout=timeout)
+    for attempt in range(2):
+        cred, auth_meta = get_credential(force=(attempt > 0), timeout=2.5)
+        if not cred:
+            raise RuntimeError(auth_meta.get("error") or "NapCat WebUI 未鉴权")
+
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {cred}",
+                "Accept": "text/event-stream",
+                "Cache-Control": "no-cache",
+            },
+            method="GET",
+        )
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            code = getattr(exc, "code", 0)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if code == 401 and attempt == 0:
+                invalidate_caches()
+                continue
+            raise
 
 
 # ---------------------------------------------------------------------------

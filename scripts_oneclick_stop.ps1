@@ -32,24 +32,24 @@ Set-Location $ProjectDir
 $killedClient = 0
 if ($OneBotDir) {
     Write-Host "[2/2] 正在停止本地协议端 ($OneBotDir)..." -ForegroundColor Yellow
-    $matchPrefix = $OneBotDir.TrimEnd('\') + '*'
+    $matchPrefix = $OneBotDir.TrimEnd('\', '/') + '\'
     try {
         $procs = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue
         foreach ($p in $procs) {
             $exe = [string]$p.ExecutablePath
-            if ($exe -and ($exe -like $matchPrefix)) {
+            if ($exe -and $exe.StartsWith($matchPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
                 $killedClient++
             }
         }
     } catch {}
 
-    foreach ($port in @(3000, 3001, 5099)) {
+    foreach ($port in @(3000, 3001, 5099, 6099)) {
         try {
             $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
             foreach ($c in $conns) {
                 $proc = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
-                if ($proc -and $proc.Path -and ($proc.Path -like $matchPrefix)) {
+                if ($proc -and $proc.Path -and $proc.Path.StartsWith($matchPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
                     $killedClient++
                 }

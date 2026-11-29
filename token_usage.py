@@ -237,7 +237,7 @@ def extract_usage_fields(usage: Any) -> dict[str, int]:
         else usage.get("totalTokenCount"),
         0,
     )
-    summed = inp + cached_read + cached_write + out
+    summed = inp + cached_read + cached_write + out + thought
     if total <= 0:
         total = summed
     return {

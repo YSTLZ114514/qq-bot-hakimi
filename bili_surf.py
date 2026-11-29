@@ -467,6 +467,23 @@ def fetch_own_dynamics(limit: int = 8) -> List[Dict[str, Any]]:
 # AI Curation ("逛一趟 B 站" using ultra-cheap gemini-3.5-flash-lite)
 # ---------------------------------------------------------------------------
 
+def _record_bili_usage(res: Dict[str, Any], source: str = "bili_surf") -> None:
+    try:
+        import token_usage
+        usage = res.get("usage") or {}
+        if res.get("ok") and usage:
+            token_usage.record_usage(
+                usage,
+                session_key="system:bili_surf",
+                source=source,
+                model=str(res.get("model") or "gemini-3.5-flash-lite"),
+                duration_ms=int(res.get("duration_ms") or 0),
+                response_len=len(str(res.get("text") or "")),
+            )
+    except Exception:
+        pass
+
+
 def run_browse_session(max_picks: int = 3) -> Dict[str, Any]:
     """Browse Bilibili feeds, pick 2-3 interesting videos via Flash-Lite, and save notes."""
     acct = load_bili_account()
@@ -512,19 +529,7 @@ def run_browse_session(max_picks: int = 3) -> Dict[str, Any]:
         )
 
         # Record tiny token spend into token_usage ledger if available
-        try:
-            import token_usage
-            usage = res.get("usage") or {}
-            if res.get("ok") and usage:
-                token_usage.record_turn(
-                    session_key="system:bili_surf",
-                    source="bili_surf",
-                    model=str(res.get("model") or "gemini-3.5-flash-lite"),
-                    usage=usage,
-                    duration_ms=int(res.get("duration_ms") or 0),
-                )
-        except Exception:
-            pass
+        _record_bili_usage(res, source="bili_surf")
 
         cand_map = {c["bvid"]: c for c in fresh}
         picks_raw: List[Dict[str, Any]] = []
@@ -928,6 +933,7 @@ def sync_bili_inbox_replies(limit: int = 12, generate_drafts: bool = True) -> Di
                     timeout=18.0,
                 )
                 if r.get("ok") and r.get("text"):
+                    _record_bili_usage(r, source="bili_draft")
                     x["draft_reply"] = re.sub(r"。+", " ", r["text"].strip()).strip()[:120]
 
         payload = {"last_poll_ts": int(time.time()), "items": items}
@@ -1148,6 +1154,7 @@ def comment_on_video(bvid: str, custom_text: str = "", manual: bool = False) -> 
         )
         if not res.get("ok") or not res.get("text"):
             return {"ok": False, "error": f"AI 生成评论失败：{res.get('error') or '空回复'}"}
+        _record_bili_usage(res, source="bili_comment")
         msg = _clean_bili_comment(res["text"])
 
     result = post_bili_reply_raw(
@@ -1209,6 +1216,7 @@ def reply_to_inbox_item(item_id: str, custom_text: str = "", manual: bool = Fals
         )
         if not r.get("ok") or not r.get("text"):
             return {"ok": False, "error": f"AI 生成回复失败：{r.get('error') or '空回复'}"}
+        _record_bili_usage(r, source="bili_reply")
         msg = _clean_bili_comment(r["text"])
 
     result = post_bili_reply_raw(

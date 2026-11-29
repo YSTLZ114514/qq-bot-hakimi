@@ -65,7 +65,8 @@ function formatRichMessageHtml(msg) {
   const raw = String(msg.content ?? msg.text ?? msg.raw_message ?? '');
   return escapeHtml(raw).replace(/\[CQ:([a-zA-Z0-9_-]+)([^\]]*)\]/g, (_, cqType) => {
     const map = { image: '图片', at: '@成员', face: '表情', reply: '引用', forward: '合并转发', record: '语音', video: '视频', file: '文件' };
-    return `<span class="cq-tag">[${map[cqType] || cqType}]</span>`;
+    const label = Object.prototype.hasOwnProperty.call(map, cqType) ? map[cqType] : cqType;
+    return `<span class="cq-tag">[${label}]</span>`;
   });
 }
 

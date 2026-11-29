@@ -85,8 +85,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "night_time": "23:30",
     # 2. Proactive Owner Sharing & Caring
     "owner_share_enabled": True,
-    "owner_share_daily_max": 2,
-    "owner_share_min_gap_hours": 4,
+    "owner_share_daily_max": 1,
+    "owner_share_min_gap_hours": 8,
     "quiet_start": "00:30",
     "quiet_end": "08:00",
     # 3. Daily Diary
@@ -98,7 +98,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "closure_enabled": True,
     # 5. Bilibili Automation Mirrors (synced with bili_surf plugin & WebUI)
     "bili_auto_browse": True,
-    "bili_browse_interval_hours": 4,
+    "bili_browse_interval_hours": 6,
     "bili_auto_share_groups": False,
     "bili_share_times": "12:30,18:30,21:30",
     "bili_share_min_score": 14,
@@ -303,7 +303,8 @@ def load_diaries() -> List[Dict[str, Any]]:
     seeded: List[Dict[str, Any]] = []
     if os.path.isfile(_SURFCORE_DIARY):
         try:
-            txt = open(_SURFCORE_DIARY, "r", encoding="utf-8-sig").read().strip()
+            with open(_SURFCORE_DIARY, "r", encoding="utf-8-sig") as dfh:
+                txt = dfh.read().strip()
             if txt:
                 seeded.append(
                     {
@@ -457,12 +458,13 @@ def _gen_deko_text(prompt: str, source: str = "companion") -> str:
         import token_usage
         usage = res.get("usage") or {}
         if res.get("ok") and usage:
-            token_usage.record_turn(
+            token_usage.record_usage(
+                usage,
                 session_key="system:companion",
                 source=source,
                 model=str(res.get("model") or "gemini-3.5-flash-lite"),
-                usage=usage,
                 duration_ms=int(res.get("duration_ms") or 0),
+                response_len=len(str(res.get("text") or "")),
             )
     except Exception:
         pass
@@ -640,6 +642,16 @@ def write_daily_diary(napcat_call: Optional[Callable[..., Any]] = None, push_dm:
 # ---------------------------------------------------------------------------
 
 def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, Any]:
+    try:
+        import bot_plugins
+        companion_on = bool(bot_plugins.is_enabled("owner_companion"))
+        bili_on = bool(bot_plugins.is_enabled("bili_surf"))
+    except Exception:
+        companion_on = True
+        bili_on = True
+    if not companion_on and not bili_on:
+        return {"actions": []}
+
     cfg = load_config()
     st = load_state()
     now = time.time()
@@ -648,49 +660,61 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
     cur_mins = dt.hour * 60 + dt.minute
     actions: List[str] = []
 
-    # 1. Morning greeting (with configurable catch-up grace hours)
-    if cfg["morning_enabled"] and st.get("last_morning_date") != today_key:
-        m_mins = _hhmm_to_mins(cfg["morning_time"])
-        grace = int(cfg["morning_grace_hours"]) * 60
-        if m_mins <= cur_mins <= m_mins + grace:
-            r = send_morning_greeting(napcat_call, catch_up=(cur_mins - m_mins > 15))
-            if r.get("ok"):
-                actions.append("morning_greeting")
+    if companion_on:
+        # 1. Morning greeting (with configurable catch-up grace hours)
+        if cfg["morning_enabled"] and st.get("last_morning_date") != today_key:
+            m_mins = _hhmm_to_mins(cfg["morning_time"])
+            grace = int(cfg["morning_grace_hours"]) * 60
+            if m_mins <= cur_mins <= m_mins + grace:
+                r = send_morning_greeting(napcat_call, catch_up=(cur_mins - m_mins > 15))
+                if r.get("ok"):
+                    actions.append("morning_greeting")
 
-    # 2. Night greeting (within 30 min window)
-    if cfg["night_enabled"] and st.get("last_night_date") != today_key:
-        n_mins = _hhmm_to_mins(cfg["night_time"])
-        if n_mins <= cur_mins <= n_mins + 30:
-            r = send_night_greeting(napcat_call)
-            if r.get("ok"):
-                actions.append("night_greeting")
+        # 2. Night greeting (within 30 min window)
+        if cfg["night_enabled"] and st.get("last_night_date") != today_key:
+            n_mins = _hhmm_to_mins(cfg["night_time"])
+            if n_mins <= cur_mins <= n_mins + 30:
+                r = send_night_greeting(napcat_call)
+                if r.get("ok"):
+                    actions.append("night_greeting")
 
-    # 3. Daily diary (within 40 min window)
-    if cfg["diary_enabled"] and st.get("last_diary_date") != today_key:
-        d_mins = _hhmm_to_mins(cfg["diary_time"])
-        if d_mins <= cur_mins <= d_mins + 40:
-            r = write_daily_diary(napcat_call)
-            if r.get("ok"):
-                actions.append("daily_diary")
+        # 3. Daily diary (within 40 min window)
+        if cfg["diary_enabled"] and st.get("last_diary_date") != today_key:
+            d_mins = _hhmm_to_mins(cfg["diary_time"])
+            if d_mins <= cur_mins <= d_mins + 40:
+                r = write_daily_diary(napcat_call)
+                if r.get("ok"):
+                    actions.append("daily_diary")
 
-    # 4. Proactive Owner Sharing (outside quiet hours, respecting daily cap & min gap)
-    if (
-        cfg["owner_share_enabled"]
-        and cfg["owner_share_daily_max"] > 0
-        and not _in_quiet_hours(dt, cfg["quiet_start"], cfg["quiet_end"])
-    ):
-        st = load_state()
-        cnt = int(st.get("owner_share_count_today") or 0) if st.get("owner_share_date") == today_key else 0
-        last_share_ts = float(st.get("last_owner_share_ts") or 0.0)
-        gap_ok = (now - last_share_ts) >= float(cfg["owner_share_min_gap_hours"]) * 3600.0
-        # Avoid firing right at the same minute as morning greeting
-        if cnt < cfg["owner_share_daily_max"] and gap_ok and dt.hour >= 10:
-            r = send_owner_proactive_share(napcat_call)
-            if r.get("ok"):
-                actions.append("owner_share")
+        # 4. Proactive Owner Sharing (outside quiet hours, avoiding ±90m around morning/night greetings, with natural jitter)
+        if (
+            cfg["owner_share_enabled"]
+            and cfg["owner_share_daily_max"] > 0
+            and not _in_quiet_hours(dt, cfg["quiet_start"], cfg["quiet_end"])
+        ):
+            m_mins = _hhmm_to_mins(cfg["morning_time"])
+            n_mins = _hhmm_to_mins(cfg["night_time"])
+            near_greeting = (
+                (cfg["morning_enabled"] and abs(cur_mins - m_mins) < 90)
+                or (cfg["night_enabled"] and min(abs(cur_mins - n_mins), 1440 - abs(cur_mins - n_mins)) < 90)
+            )
+            st = load_state()
+            cnt = int(st.get("owner_share_count_today") or 0) if st.get("owner_share_date") == today_key else 0
+            last_share_ts = float(st.get("last_owner_share_ts") or 0.0)
+            gap_ok = (now - last_share_ts) >= float(cfg["owner_share_min_gap_hours"]) * 3600.0
+            if (
+                not near_greeting
+                and cnt < cfg["owner_share_daily_max"]
+                and gap_ok
+                and dt.hour >= 11
+                and random.random() < 0.04
+            ):
+                r = send_owner_proactive_share(napcat_call)
+                if r.get("ok"):
+                    actions.append("owner_share")
 
-    # 5. Bilibili auto-reply to received inbox comments & auto-comment on watched videos (daytime, strictly capped)
-    if not _in_quiet_hours(dt, cfg["quiet_start"], cfg["quiet_end"]) and 9 <= dt.hour <= 23:
+    # 5. Bilibili auto-reply to received inbox comments & auto-comment on watched videos (requires bili_surf enabled)
+    if bili_on and not _in_quiet_hours(dt, cfg["quiet_start"], cfg["quiet_end"]) and 9 <= dt.hour <= 23:
         cap = int(cfg.get("bili_comment_daily_max", 3))
         cd_mins = int(cfg.get("bili_comment_cooldown_mins", 60))
         if cfg.get("bili_auto_reply_inbox"):

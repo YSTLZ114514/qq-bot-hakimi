@@ -759,7 +759,8 @@ async def ws_client_connect(url: str, token: str = "") -> AsyncWS:
     if parsed.query:
         path += "?" + parsed.query
 
-    reader, writer = await asyncio.open_connection(host, port)
+    use_ssl = parsed.scheme.lower() == "wss"
+    reader, writer = await asyncio.open_connection(host, port, ssl=use_ssl if use_ssl else None)
     try:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         headers = [
@@ -1463,36 +1464,40 @@ class GuardBridge:
     ):
         """Send bubble #2..N sequentially with natural typing delay (0 extra LLM/quota cost)."""
         endpoint = "/send_private_msg" if is_dm else "/send_group_msg"
-        for chunk in texts:
-            lo = max(0.2, float(SPLIT_DELAY_MIN_SECS))
-            hi = max(lo, float(SPLIT_DELAY_MAX_SECS))
-            # Slightly longer pause for longer bubbles, capped nicely
-            base_delay = lo if hi <= lo else random.uniform(lo, hi)
-            extra = min(0.8, len(chunk) * 0.025)
-            await asyncio.sleep(base_delay + extra)
-            payload = (
-                {"user_id": int(user_id), "message": chunk}
-                if is_dm and user_id.isdigit()
-                else (
-                    {"group_id": int(group_id), "message": chunk}
-                    if (not is_dm) and group_id.isdigit()
-                    else None
+        try:
+            for chunk in texts:
+                lo = max(0.2, float(SPLIT_DELAY_MIN_SECS))
+                hi = max(lo, float(SPLIT_DELAY_MAX_SECS))
+                # Slightly longer pause for longer bubbles, capped nicely
+                base_delay = lo if hi <= lo else random.uniform(lo, hi)
+                extra = min(0.8, len(chunk) * 0.025)
+                await asyncio.sleep(base_delay + extra)
+                payload = (
+                    {"user_id": int(user_id), "message": chunk}
+                    if is_dm and user_id.isdigit()
+                    else (
+                        {"group_id": int(group_id), "message": chunk}
+                        if (not is_dm) and group_id.isdigit()
+                        else None
+                    )
                 )
-            )
-            if not payload:
-                return
-            try:
-                ok, data, err = await asyncio.to_thread(
-                    _napcat_http_post, endpoint, payload, 6.0
-                )
-                if ok and isinstance(data, dict) and data.get("message_id"):
-                    self.remember_bot_msg_id(str(data["message_id"]))
-                elif not ok:
-                    log(f"Split bubble send failed ({chat_key}): {err}")
+                if not payload:
                     return
-            except Exception as exc:
-                log(f"Split bubble send error ({chat_key}): {exc}")
-                return
+                try:
+                    ok, data, err = await asyncio.to_thread(
+                        _napcat_http_post, endpoint, payload, 6.0
+                    )
+                    if ok and isinstance(data, dict) and data.get("message_id"):
+                        self.remember_bot_msg_id(str(data["message_id"]))
+                    elif not ok:
+                        log(f"Split bubble send failed ({chat_key}): {err}")
+                        return
+                except Exception as exc:
+                    log(f"Split bubble send error ({chat_key}): {exc}")
+                    return
+        finally:
+            if chat_key and self.active_send_counts.get(chat_key, 0) > 0:
+                self.active_send_counts[chat_key] -= 1
 
     def _spawn_bg(self, coro):
         task = asyncio.create_task(coro)
@@ -2648,6 +2653,8 @@ class GuardBridge:
                 await self.upstream_ws.send_text(raw)
                 if split_followups:
                     uid_for_split = send_chat_key[3:] if outbound_is_dm else ""
+                    if send_chat_key:
+                        self.active_send_counts[send_chat_key] += 1
                     self._spawn_bg(
                         self._send_split_followups(
                             send_chat_key,

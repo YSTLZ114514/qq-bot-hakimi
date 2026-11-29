@@ -1438,19 +1438,20 @@ export async function mount(container, ctx) {
     el.querySelector('#napcat-core-cfg-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (ui.coreSaving) return;
+      const payload = {
+        consoleLog: Boolean(el.querySelector('#core-console-log')?.checked),
+        consoleLogLevel: String(el.querySelector('#core-console-lvl')?.value || 'info'),
+        fileLog: Boolean(el.querySelector('#core-file-log')?.checked),
+        fileLogLevel: String(el.querySelector('#core-file-lvl')?.value || 'debug'),
+        autoTimeSync: Boolean(el.querySelector('#core-time-sync')?.checked),
+        o3HookMode: Number(el.querySelector('#core-o3-mode')?.value) || 0,
+        packetBackend: String(el.querySelector('#core-pkt-backend')?.value || 'auto').trim(),
+        packetServer: String(el.querySelector('#core-pkt-server')?.value || '').trim(),
+      };
       ui.coreSaving = true;
       renderNetworkPane();
       try {
-        const res = await apiPut('/api/napcat/core-config', {
-          consoleLog: Boolean(el.querySelector('#core-console-log')?.checked),
-          consoleLogLevel: String(el.querySelector('#core-console-lvl')?.value || 'info'),
-          fileLog: Boolean(el.querySelector('#core-file-log')?.checked),
-          fileLogLevel: String(el.querySelector('#core-file-lvl')?.value || 'debug'),
-          autoTimeSync: Boolean(el.querySelector('#core-time-sync')?.checked),
-          o3HookMode: Number(el.querySelector('#core-o3-mode')?.value) || 0,
-          packetBackend: String(el.querySelector('#core-pkt-backend')?.value || 'auto').trim(),
-          packetServer: String(el.querySelector('#core-pkt-server')?.value || '').trim(),
-        });
+        const res = await apiPut('/api/napcat/core-config', payload);
         if (destroyed) return;
         if (ui.info) ui.info.napcat_config = res;
         showToast(res?.message || 'NapCat 核心配置已保存', 'success');
@@ -1584,6 +1585,8 @@ export async function mount(container, ctx) {
   function renderLogFileContent() {
     const box = panes.logs.querySelector('#napcat-file-console');
     const meta = panes.logs.querySelector('#napcat-file-meta');
+    const copyBtn = panes.logs.querySelector('#napcat-file-copy-btn');
+    if (copyBtn) copyBtn.disabled = !ui.logFileContent;
     if (!box) return;
     if (ui.logFileLoading) { box.innerHTML = '<div class="text-muted">正在加载日志文件内容…</div>'; return; }
     if (!ui.logFiles.length) {

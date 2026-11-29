@@ -72,6 +72,7 @@ _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 _SECRET_KEY_RE = re.compile(r"(?:TOKEN|SECRET|PASSWORD|API_KEY)", re.IGNORECASE)
 _presets_lock = threading.Lock()
+_STORE_WRITE_LOCK = threading.RLock()
 
 _PREVIEWABLE_EXTS = {
     ".md", ".txt", ".py", ".json", ".toml", ".env", ".sh", ".command",
@@ -1065,6 +1066,11 @@ def _write_bot_env_updates(changed_map, backup_dir=None):
 
 def update_bot_env(updates, sync_toml=True):
     """Backup and update bot.env in-place preserving comments/order & mode 0o600."""
+    with _STORE_WRITE_LOCK:
+        return _update_bot_env_locked(updates, sync_toml=sync_toml)
+
+
+def _update_bot_env_locked(updates, sync_toml=True):
     current_env = parse_bot_env()
     normalized_updates, changed_keys = _validate_env_updates(updates, current_env=current_env)
 
@@ -1122,6 +1128,11 @@ def update_bot_env(updates, sync_toml=True):
 
 def sync_env_to_toml():
     """Explicitly sync ADMIN_QQ_IDS, NAPCAT_TOKEN, NAPCAT_HTTP_URL, and GUARD_LISTEN_PORT from bot.env into config.toml."""
+    with _STORE_WRITE_LOCK:
+        return _sync_env_to_toml_locked()
+
+
+def _sync_env_to_toml_locked():
     env = parse_bot_env()
     admins = _split_csv(env.get("ADMIN_QQ_IDS", ""))
     token = (env.get("NAPCAT_TOKEN") or "").strip()
@@ -1434,6 +1445,11 @@ def get_workbench_state():
 
 def update_workbench(env_updates=None, toml_updates=None):
     """Atomically validate, backup, and update bot.env + config.toml from Workbench."""
+    with _STORE_WRITE_LOCK:
+        return _update_workbench_locked(env_updates=env_updates, toml_updates=toml_updates)
+
+
+def _update_workbench_locked(env_updates=None, toml_updates=None):
     if env_updates is None:
         env_updates = {}
     if toml_updates is None:
@@ -2471,88 +2487,93 @@ def get_permissions_state(napcat_groups=None, bot_roles=None):
 
 
 def update_permissions(payload):
-    if not isinstance(payload, dict):
-        raise StoreError("无效的权限更新请求")
-    cur = bot_permissions.load_policy(force=True)
-    merged = dict(cur)
-    if "global" in payload:
-        if not isinstance(payload["global"], dict):
-            raise StoreError("global 必须是对象")
-        new_glob = dict(cur.get("global") or {})
-        new_glob.update(payload["global"])
-        merged["global"] = new_glob
-    if "limits" in payload:
-        if not isinstance(payload["limits"], dict):
-            raise StoreError("limits 必须是对象")
-        new_lim = dict(cur.get("limits") or {})
-        new_lim.update(payload["limits"])
-        merged["limits"] = new_lim
-    if "groups" in payload:
-        if not isinstance(payload["groups"], dict):
-            raise StoreError("groups 必须是对象")
-        merged["groups"] = payload["groups"]
-    return bot_permissions.save_policy(merged)
+    with _STORE_WRITE_LOCK:
+        if not isinstance(payload, dict):
+            raise StoreError("无效的权限更新请求")
+        cur = bot_permissions.load_policy(force=True)
+        merged = dict(cur)
+        if "global" in payload:
+            if not isinstance(payload["global"], dict):
+                raise StoreError("global 必须是对象")
+            new_glob = dict(cur.get("global") or {})
+            new_glob.update(payload["global"])
+            merged["global"] = new_glob
+        if "limits" in payload:
+            if not isinstance(payload["limits"], dict):
+                raise StoreError("limits 必须是对象")
+            new_lim = dict(cur.get("limits") or {})
+            new_lim.update(payload["limits"])
+            merged["limits"] = new_lim
+        if "groups" in payload:
+            if not isinstance(payload["groups"], dict):
+                raise StoreError("groups 必须是对象")
+            merged["groups"] = payload["groups"]
+        return bot_permissions.save_policy(merged)
 
 
 def update_group_permissions(group_id, payload):
-    gid = str(group_id or "").strip()
-    if not bot_permissions.is_valid_group_id(gid):
-        raise StoreError("群号格式无效（需为 5~15 位纯数字）")
-    if not isinstance(payload, dict):
-        raise StoreError("无效的群权限更新请求")
+    with _STORE_WRITE_LOCK:
+        gid = str(group_id or "").strip()
+        if not bot_permissions.is_valid_group_id(gid):
+            raise StoreError("群号格式无效（需为 5~15 位纯数字）")
+        if not isinstance(payload, dict):
+            raise StoreError("无效的群权限更新请求")
 
-    cur = bot_permissions.load_policy(force=True)
-    groups = dict(cur.get("groups") or {})
-    existing = dict(groups.get(gid) or {})
+        cur = bot_permissions.load_policy(force=True)
+        groups = dict(cur.get("groups") or {})
+        existing = dict(groups.get(gid) or {})
 
-    overrides = payload.get("overrides")
-    if overrides is None:
-        overrides = existing.get("overrides") or {}
-    if not isinstance(overrides, dict):
-        raise StoreError("overrides 必须是对象")
+        overrides = payload.get("overrides")
+        if overrides is None:
+            overrides = existing.get("overrides") or {}
+        if not isinstance(overrides, dict):
+            raise StoreError("overrides 必须是对象")
 
-    label = str(payload.get("label") if "label" in payload else existing.get("label", "")).strip()
-    if overrides or label:
-        groups[gid] = {"label": label, "overrides": overrides}
-    else:
-        groups.pop(gid, None)
+        label = str(payload.get("label") if "label" in payload else existing.get("label", "")).strip()
+        if overrides or label:
+            groups[gid] = {"label": label, "overrides": overrides}
+        else:
+            groups.pop(gid, None)
 
-    nxt = dict(cur)
-    nxt["groups"] = groups
-    return bot_permissions.save_policy(nxt)
+        nxt = dict(cur)
+        nxt["groups"] = groups
+        return bot_permissions.save_policy(nxt)
 
 
 def delete_group_permissions(group_id):
-    gid = str(group_id or "").strip()
-    if not bot_permissions.is_valid_group_id(gid):
-        raise StoreError("群号格式无效")
-    cur = bot_permissions.load_policy(force=True)
-    groups = dict(cur.get("groups") or {})
-    removed = gid in groups
-    groups.pop(gid, None)
-    nxt = dict(cur)
-    nxt["groups"] = groups
-    saved = bot_permissions.save_policy(nxt)
-    return {"removed": removed, "group_id": gid, "policy": saved}
+    with _STORE_WRITE_LOCK:
+        gid = str(group_id or "").strip()
+        if not bot_permissions.is_valid_group_id(gid):
+            raise StoreError("群号格式无效")
+        cur = bot_permissions.load_policy(force=True)
+        groups = dict(cur.get("groups") or {})
+        removed = gid in groups
+        groups.pop(gid, None)
+        nxt = dict(cur)
+        nxt["groups"] = groups
+        saved = bot_permissions.save_policy(nxt)
+        return {"removed": removed, "group_id": gid, "policy": saved}
 
 
 def apply_permissions_template(template_id, keep_groups=True, keep_limits=True):
-    try:
-        return bot_permissions.apply_template(
-            template_id,
-            keep_groups=bool(keep_groups),
-            keep_limits=bool(keep_limits),
-        )
-    except ValueError as exc:
-        raise StoreError(str(exc), status_code=400)
+    with _STORE_WRITE_LOCK:
+        try:
+            return bot_permissions.apply_template(
+                template_id,
+                keep_groups=bool(keep_groups),
+                keep_limits=bool(keep_limits),
+            )
+        except ValueError as exc:
+            raise StoreError(str(exc), status_code=400)
 
 
 def reset_permissions(keep_groups=False):
-    cur = bot_permissions.load_policy(force=True)
-    nxt = bot_permissions.default_policy()
-    if keep_groups:
-        nxt["groups"] = cur.get("groups") or {}
-    return bot_permissions.save_policy(nxt)
+    with _STORE_WRITE_LOCK:
+        cur = bot_permissions.load_policy(force=True)
+        nxt = bot_permissions.default_policy()
+        if keep_groups:
+            nxt["groups"] = cur.get("groups") or {}
+        return bot_permissions.save_policy(nxt)
 
 
 def evaluate_permission(payload):

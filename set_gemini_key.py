@@ -122,14 +122,35 @@ def main() -> int:
             gemini_api_client._OAUTH_CACHE["creds"] = None
             print(f"\n[OK] 已保存服务账号 JSON 凭证到 {dest_path}（项目: {detected_proj or '默认'}）")
         else:
+            # Distinguish AI Studio API Key (AIza...) vs Vertex AI Express API Key (AQ....)
+            is_aistudio_default = entered.startswith("AIza")
+            print("\n请选择该 API Key 对应的渠道：")
+            print(f"  1. Google AI Studio (generativelanguage.googleapis.com){' [默认]' if is_aistudio_default else ''}")
+            print(f"  2. Vertex AI Express (aiplatform.googleapis.com){' [默认]' if not is_aistudio_default else ''}")
+            try:
+                mode_ans = input("请输入 1 或 2（直接回车使用默认）> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                mode_ans = ""
+            if mode_ans == "2" or (not mode_ans and not is_aistudio_default):
+                chosen_mode = "vertex"
+                chosen_base = "https://aiplatform.googleapis.com"
+            else:
+                chosen_mode = "aistudio"
+                chosen_base = "https://generativelanguage.googleapis.com"
+
             updates = {
                 "LLM_BACKEND": "gemini_api",
+                "GEMINI_API_MODE": chosen_mode,
+                "GEMINI_API_BASE_URL": chosen_base,
                 "GEMINI_API_KEY": entered,
             }
+            if chosen_mode == "aistudio":
+                updates["VERTEX_CREDENTIALS_JSON"] = ""
             _update_bot_env(env_path, updates)
             for k, v in updates.items():
                 os.environ[k] = v
-            print(f"\n[OK] 已保存 GEMINI_API_KEY ({_mask(entered)}) 到 bot.env")
+            gemini_api_client._OAUTH_CACHE["creds"] = None
+            print(f"\n[OK] 已保存 GEMINI_API_KEY ({_mask(entered)}) 到 bot.env（渠道: {chosen_mode}）")
 
     if not gemini_api_client.has_any_credentials():
         print("\n[!] 尚未检测到可用的服务账号 JSON、本机 ADC 或 API Key。")

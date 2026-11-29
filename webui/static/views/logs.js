@@ -10,11 +10,26 @@ const ANSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
 const QR_ROW_RE = /[█▀▄▌▐░▒▓■□▪▫]{6,}/;
 
 function highlightText(raw, query) {
-  const safe = escapeHtml(raw);
+  const text = String(raw ?? '');
   const q = String(query || '').trim();
-  if (!q) return safe;
+  if (!q) return escapeHtml(text);
   const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return safe.replace(new RegExp(escapedQ, 'gi'), (m) => `<mark class="log-mark">${m}</mark>`);
+  const re = new RegExp(escapedQ, 'gi');
+  let out = '';
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      out += escapeHtml(text.slice(lastIdx, m.index));
+    }
+    out += `<mark class="log-mark">${escapeHtml(m[0])}</mark>`;
+    lastIdx = re.lastIndex;
+    if (m[0].length === 0) re.lastIndex += 1;
+  }
+  if (lastIdx < text.length) {
+    out += escapeHtml(text.slice(lastIdx));
+  }
+  return out;
 }
 
 function normalizeEntry(raw) {
@@ -104,6 +119,7 @@ export async function mount(container, ctx) {
   let eventSource = null;
   let reconnectTimer = null;
   let napcatPollTimer = null;
+  let connectSeq = 0;
   let destroyed = false;
 
   const actionsEl = ctx.setActions(`
@@ -361,40 +377,55 @@ export async function mount(container, ctx) {
   }
 
   async function connectSource() {
+    const seq = ++connectSeq;
+    const mySource = source;
     closeStreams();
     entries = [];
     seenIds = new Set();
     pauseQueue = [];
 
-    if (source === 'napcat') {
+    if (mySource === 'napcat') {
       setConnBadge('拉取中…', 'badge-muted');
       await loadNapcatLogs();
+      if (destroyed || seq !== connectSeq || source !== 'napcat') return;
       napcatPollTimer = setInterval(() => {
-        if (!destroyed && !document.hidden && source === 'napcat') loadNapcatLogs();
+        if (!destroyed && seq === connectSeq && !document.hidden && source === 'napcat') loadNapcatLogs();
       }, 5000);
       return;
     }
 
     setConnBadge('连接中…', 'badge-muted');
     try {
-      const tail = await apiGet(`/api/logs/tail?source=${encodeURIComponent(source)}&lines=200`);
-      if (destroyed) return;
+      const tail = await apiGet(`/api/logs/tail?source=${encodeURIComponent(mySource)}&lines=200`);
+      if (destroyed || seq !== connectSeq) return;
       const list = Array.isArray(tail?.entries) ? tail.entries : (Array.isArray(tail) ? tail : []);
       pushEntries(list);
       renderConsole();
     } catch (err) {
-      if (!destroyed) showToast(`拉取日志失败: ${err.message}`, 'error');
+      if (!destroyed && seq === connectSeq) showToast(`拉取日志失败: ${err.message}`, 'error');
     }
 
-    if (destroyed) return;
+    if (destroyed || seq !== connectSeq) return;
     const startSSE = () => {
-      if (destroyed || source === 'napcat') return;
-      const es = new EventSource(`/api/logs/stream?source=${encodeURIComponent(source)}&initial=0`);
+      if (destroyed || seq !== connectSeq || source === 'napcat') return;
+      if (eventSource) {
+        try { eventSource.close(); } catch (_) {}
+        eventSource = null;
+      }
+      const es = new EventSource(`/api/logs/stream?source=${encodeURIComponent(mySource)}&initial=0`);
       eventSource = es;
       es.onopen = () => {
+        if (destroyed || seq !== connectSeq) {
+          try { es.close(); } catch (_) {}
+          return;
+        }
         if (!paused) setConnBadge('实时连接中', 'badge-success');
       };
       es.onmessage = (ev) => {
+        if (destroyed || seq !== connectSeq) {
+          try { es.close(); } catch (_) {}
+          return;
+        }
         if (!ev.data || ev.data === 'ping' || ev.data === ':ping') return;
         try {
           const obj = JSON.parse(ev.data);
@@ -403,8 +434,10 @@ export async function mount(container, ctx) {
       };
       es.onerror = () => {
         try { es.close(); } catch (_) {}
-        if (destroyed || source === 'napcat') return;
+        if (eventSource === es) eventSource = null;
+        if (destroyed || seq !== connectSeq || source === 'napcat') return;
         setConnBadge('重连中…', 'badge-amber');
+        if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(startSSE, 2500);
       };
     };

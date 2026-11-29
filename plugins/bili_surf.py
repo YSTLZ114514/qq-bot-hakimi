@@ -140,12 +140,14 @@ class BiliSurfPlugin(BotPlugin):
             return None
 
         if _CMD_STATUS_RE.match(text):
-            try:
-                summary = bili_surf.format_bili_summary_for_admin()
-                _napcat_post("/send_private_msg", {"user_id": int(uid), "message": summary})
-                return {"drop": True}
-            except Exception as exc:
-                sys.stderr.write(f"[bili-surf] /b站 error: {exc}\n")
+            def _bg_status(target_uid: str):
+                try:
+                    summary = bili_surf.format_bili_summary_for_admin()
+                    _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": summary})
+                except Exception as exc:
+                    sys.stderr.write(f"[bili-surf] /b站 error: {exc}\n")
+            threading.Thread(target=_bg_status, args=(uid,), daemon=True).start()
+            return {"drop": True}
 
         if _CMD_BROWSE_RE.match(text):
             def _bg_browse(target_uid: str):

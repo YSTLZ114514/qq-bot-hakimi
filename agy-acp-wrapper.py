@@ -2827,7 +2827,7 @@ def main():
         try:
             hook_sections = bot_plugins.run_prompt_hooks(plugin_turn_ctx)
             for hs in hook_sections or ():
-                add_section(hs, "hook:" + prompt_diet.digest(hs))
+                add_section(hs)
         except Exception as exc:
             sys.stderr.write(f"[agy-wrapper] plugin prompt hooks error: {exc}\n")
 
@@ -3183,6 +3183,34 @@ def main():
                             _notify_admin_api_error_once(text, group_id=turn.get("group_id") or "")
                             text = "" if (turn["is_group"] or turn["buffer_ambient"]) else UPSTREAM_ERROR_REPLY
                         elif text:
+                            # Run plugin response postprocess hooks BEFORE qq_actions so plugin directives
+                            # like [[QQ:IGNORE ...]] / [[QQ:MEME:...]] are handled before qq_actions strips unknown [[QQ:...]].
+                            if (
+                                not turn.get("blocked")
+                                and not turn.get("cancelled")
+                                and text != repeat_chain.FOLLOW_TOKEN
+                                and not NO_REPLY_ONLY_RE.match(text)
+                            ):
+                                try:
+                                    hook_ctx = turn.get("plugin_turn_ctx") or {
+                                        "is_group": turn["is_group"],
+                                        "is_dm": not turn["is_group"],
+                                        "is_admin": turn.get("actor_role") == "admin",
+                                        "group_id": turn["group_id"],
+                                        "sender_id": turn["sender_id"],
+                                        "actor_role": turn.get("actor_role") or "member",
+                                        "user_text": "",
+                                        "directly_addressed": not turn["buffer_ambient"],
+                                        "is_lurking": turn["buffer_ambient"],
+                                        "is_task": not turn["sanitize"],
+                                        "session_id": sid,
+                                    }
+                                    hooked = bot_plugins.run_response_hooks(text, hook_ctx)
+                                    if isinstance(hooked, str):
+                                        text = hooked
+                                except Exception as exc:
+                                    sys.stderr.write(f"[agy-wrapper] plugin response hooks error: {exc}\n")
+
                             casual_post_on = bool(
                                 bot_plugins.is_enabled("style_hygiene")
                                 and bot_plugins.get_setting("style_hygiene", "casual_postprocess", True)
@@ -3195,26 +3223,27 @@ def main():
                                 )
                             else:
                                 post_fn = None
-                            act_res = qq_actions.process_model_output(
-                                text=text,
-                                actor_role=turn.get("actor_role") or "member",
-                                is_group=turn["is_group"],
-                                group_id=turn["group_id"],
-                                dm_user_id=turn["sender_id"],
-                                bot_qq_id=BOT_QQ_ID,
-                                admin_qq_ids=ADMIN_QQ_IDS,
-                                project_dir=_SCRIPT_DIR,
-                                text_postprocessor=post_fn,
-                            )
-                            text = act_res["final_text"]
-                            any_action_executed = bool(act_res.get("any_action_executed"))
-                            if (
-                                not text
-                                and not any_action_executed
-                                and act_res.get("blocked")
-                                and not turn["buffer_ambient"]
-                            ):
-                                text = "这个权限我这边没开哦"
+                            if text and not NO_REPLY_ONLY_RE.match(text):
+                                act_res = qq_actions.process_model_output(
+                                    text=text,
+                                    actor_role=turn.get("actor_role") or "member",
+                                    is_group=turn["is_group"],
+                                    group_id=turn["group_id"],
+                                    dm_user_id=turn["sender_id"],
+                                    bot_qq_id=BOT_QQ_ID,
+                                    admin_qq_ids=ADMIN_QQ_IDS,
+                                    project_dir=_SCRIPT_DIR,
+                                    text_postprocessor=post_fn,
+                                )
+                                text = act_res["final_text"]
+                                any_action_executed = bool(act_res.get("any_action_executed"))
+                                if (
+                                    not text
+                                    and not any_action_executed
+                                    and act_res.get("blocked")
+                                    and not turn["buffer_ambient"]
+                                ):
+                                    text = "这个权限我这边没开哦"
                         if (
                             not text
                             and not any_action_executed
@@ -3223,34 +3252,6 @@ def main():
                             and not turn["buffer_ambient"]
                         ):
                             text = "刚往前翻了一下聊天记录 没找到这段原文"
-
-        # Custom plugin response postprocess hooks (only on real non-silent, non-FOLLOW_REPEAT text)
-        if (
-            text
-            and not turn.get("blocked")
-            and not turn.get("cancelled")
-            and text != repeat_chain.FOLLOW_TOKEN
-            and not NO_REPLY_ONLY_RE.match(text)
-        ):
-            try:
-                hook_ctx = turn.get("plugin_turn_ctx") or {
-                    "is_group": turn["is_group"],
-                    "is_dm": not turn["is_group"],
-                    "is_admin": turn.get("actor_role") == "admin",
-                    "group_id": turn["group_id"],
-                    "sender_id": turn["sender_id"],
-                    "actor_role": turn.get("actor_role") or "member",
-                    "user_text": "",
-                    "directly_addressed": not turn["buffer_ambient"],
-                    "is_lurking": turn["buffer_ambient"],
-                    "is_task": not turn["sanitize"],
-                    "session_id": sid,
-                }
-                hooked = bot_plugins.run_response_hooks(text, hook_ctx)
-                if isinstance(hooked, str):
-                    text = hooked
-            except Exception as exc:
-                sys.stderr.write(f"[agy-wrapper] plugin response hooks error: {exc}\n")
 
         # Streamed turns already sent their chunks; buffered ones send now
         if (turn["buffered"] or turn.get("blocked")) and not turn.get("cancelled"):
@@ -3517,6 +3518,14 @@ def main():
                                     or u_sid == cur_u_turn["session_id"]
                                 ):
                                     cur_u_turn["saw_usage_update"] = True
+                    elif upd_kind == "history_trimmed":
+                        u_sid = str(params.get("sessionId") or "")
+                        if u_sid:
+                            with state_lock:
+                                d = session_diets.get(u_sid)
+                                if d is not None:
+                                    d.reset()
+                        continue
                     elif upd_kind == "config_option_update":
                         u_sid = str(params.get("sessionId") or "")
                         upd_model = _extract_model_from_config_options(upd.get("configOptions"))

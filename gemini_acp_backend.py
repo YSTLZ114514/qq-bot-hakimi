@@ -138,7 +138,38 @@ def _read_system_instruction(cwd: str) -> str:
     return content
 
 
-def _should_enable_web_search() -> bool:
+def _infer_turn_context(plain_text: str, cwd: str) -> tuple[str, str | None, bool]:
+    """Infer (actor_role, group_id, is_dm) from wrapper state tag / CC_SESSION_KEY / cwd."""
+    is_admin_cwd = _is_admin_cwd(cwd)
+    sk = os.environ.get("CC_SESSION_KEY", "").strip()
+    is_group = sk.startswith("qq:g:")
+    group_id = sk[5:].strip() if is_group else None
+    is_dm = not is_group
+    actor_role = "admin" if is_admin_cwd else "member"
+    m = re.search(r"\[本轮状态:[^\]]*动作权限按「([^」]+)」\]", plain_text or "")
+    if m:
+        lbl = m.group(1)
+        if "管理员" in lbl:
+            actor_role = "admin"
+        elif "自主" in lbl:
+            actor_role = "autonomous"
+        else:
+            actor_role = "member"
+    if not group_id:
+        m_cc = re.search(r"\[cc-connect\b[^\]]*\bchat_id=(\d+)", plain_text or "")
+        if m_cc and not is_admin_cwd:
+            # Check if scene mentions 群聊
+            if "群聊" in (plain_text or "")[:300]:
+                group_id = m_cc.group(1)
+                is_dm = False
+    return actor_role, group_id, is_dm
+
+
+def _should_enable_web_search(
+    actor_role: str = "member",
+    group_id: str | None = None,
+    is_dm: bool = False,
+) -> bool:
     if not gemini_api_client.web_search_env_enabled():
         return False
     if bot_plugins is not None:
@@ -149,7 +180,12 @@ def _should_enable_web_search() -> bool:
             pass
     if bot_permissions is not None:
         try:
-            if not bot_permissions.is_allowed("web_search", actor_role="member"):
+            if not bot_permissions.is_allowed(
+                "web_search",
+                actor_role=actor_role or "member",
+                group_id=group_id,
+                is_dm=bool(is_dm),
+            ):
                 return False
         except Exception:
             pass
@@ -234,6 +270,7 @@ class SessionState:
         self.contents: list[dict[str, Any]] = []
         self.last_used_tokens: int = 0
         self.lock = threading.Lock()
+        self.prompt_lock = threading.Lock()
         self.cancel_event = threading.Event()
 
     def build_config_options(self) -> list[dict[str, Any]]:
@@ -366,7 +403,7 @@ class GeminiAcpServer:
                 st = SessionState.load_or_create(
                     session_id=session_id,
                     cwd=cwd,
-                    default_model=self.default_model,
+                    default_model=_default_model_for_cwd(cwd) if cwd else self.default_model,
                     default_level=self.default_level,
                 )
                 self.sessions[session_id] = st
@@ -451,6 +488,7 @@ class GeminiAcpServer:
                 st.thought_level = val
             elif cfg_id == "model" and val:
                 st.model = val
+            st.save()
             opts = st.build_config_options()
         self.emit_update(sid, {"sessionUpdate": "config_option_update", "configOptions": opts})
         self.send_result(msg_id, {"configOptions": opts})
@@ -518,6 +556,11 @@ class GeminiAcpServer:
         sys.stderr.flush()
 
         st = self._get_or_init_session(sid)
+        with st.prompt_lock:
+            self._run_prompt_serial(msg_id, st, blocks)
+
+    def _run_prompt_serial(self, msg_id: Any, st: SessionState, blocks: list[Any]) -> None:
+        sid = st.session_id
         st.cancel_event.clear()
 
         parts, plain_text = _acp_blocks_to_gemini_parts(blocks)
@@ -557,7 +600,12 @@ class GeminiAcpServer:
             pass
 
         sys_inst = _read_system_instruction(cwd)
-        enable_search = _should_enable_web_search()
+        actor_role, group_id, is_dm = _infer_turn_context(plain_text, cwd)
+        enable_search = _should_enable_web_search(
+            actor_role=actor_role,
+            group_id=group_id,
+            is_dm=is_dm,
+        )
 
         res = gemini_api_client.generate_content(
             req_contents,
@@ -593,13 +641,20 @@ class GeminiAcpServer:
             self.emit_update(sid, {"sessionUpdate": "config_option_update", "configOptions": opts})
 
         used_ctx = int(usage.get("promptTokenCount") or 0) + int(usage.get("outputTokens") or 0)
+        did_trim = False
         with st.lock:
             st.contents.append({"role": "user", "parts": parts})
             st.contents.append({"role": "model", "parts": [{"text": reply_text or "NO_REPLY"}]})
-            st.contents = _strip_old_images(_trim_history(st.contents))
+            before_len = len(st.contents)
+            trimmed = _trim_history(st.contents)
+            did_trim = len(trimmed) < before_len
+            st.contents = _strip_old_images(trimmed)
             if used_ctx > 0:
                 st.last_used_tokens = used_ctx
             st.save()
+
+        if did_trim:
+            self.emit_update(sid, {"sessionUpdate": "history_trimmed"})
 
         if used_ctx > 0:
             self.emit_usage(sid, used_ctx)

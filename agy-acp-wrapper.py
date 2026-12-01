@@ -299,10 +299,39 @@ def _notify_admin_api_error_once(err_text, group_id=""):
     snippet = str(err_text or "").strip().replace("\r", " ")
     if "Spend cap breached" in snippet:
         err_key = "spend_cap_403"
+        auto_switched = False
+        try:
+            import billing as _billing_mod
+            b_cfg = _billing_mod.load_config()
+            if str(b_cfg.get("over_budget_action") or "") == "switch_agy":
+                b_info = _billing_mod.get_backend_info()
+                if not b_info.get("is_using_agy"):
+                    auto_switched = True
+                    def _do_auto_switch_agy():
+                        try:
+                            res = _billing_mod.switch_llm_backend(
+                                "agy",
+                                reason="Google Cloud Vertex AI 触发 Spend cap breached (HTTP 403)",
+                                napcat_call=napcat_post,
+                                trigger_restart=True,
+                            )
+                            if not res.get("ok"):
+                                _billing_mod.send_admin_billing_dm(
+                                    napcat_post,
+                                    f"🚨 Vertex AI 触发 Spend cap breached (HTTP 403)，尝试自动切换 agy CLI 失败：{res.get('error')}\n"
+                                    "• 请安装并登录 Antigravity CLI (agy) 后发 /切换agy，或在 GCP 控制台提高 Spend Cap。",
+                                )
+                        except Exception as exc:
+                            sys.stderr.write(f"[agy-wrapper] auto switch agy failed: {exc}\n")
+                    threading.Thread(target=_do_auto_switch_agy, daemon=True).start()
+        except Exception:
+            pass
+        if auto_switched:
+            return
         friendly = (
             "🚨 Google Cloud Vertex AI 触发了【支出上限（Spend cap breached, HTTP 403）】！\n"
             "• 群聊已自动静默（绝不刷屏）。\n"
-            "• 请打开 Google Cloud 控制台 → Vertex AI / 结算 → 提高或取消项目的支出上限（Spend Cap），恢复后机器人会自动继续工作。"
+            "• 可直接发 /切换agy 切换为本地 Antigravity CLI 继续运行，或打开 Google Cloud 控制台提高项目的支出上限。"
         )
     elif "HTTP 429" in snippet or "RESOURCE_EXHAUSTED" in snippet:
         err_key = "quota_429"
@@ -925,6 +954,71 @@ def render_segments(segments, member_map, msg_index, local_chat_key=""):
 ADMIN_PRESENCE_WINDOW_SECS = max(
     0.0, float(os.environ.get("ADMIN_PRESENCE_WINDOW_SECS", "600") or "600")
 )
+
+_LIVE_ADMIN_REPLY_CACHE = {"mtime": -1.0, "val": None, "talk": None, "checked": 0.0}
+
+
+def _refresh_live_env_cache() -> None:
+    now = time.monotonic()
+    if now - _LIVE_ADMIN_REPLY_CACHE["checked"] < 1.0:
+        return
+    _LIVE_ADMIN_REPLY_CACHE["checked"] = now
+    try:
+        st = os.stat(bot_env.ENV_FILE)
+        if st.st_mtime != _LIVE_ADMIN_REPLY_CACHE["mtime"]:
+            _LIVE_ADMIN_REPLY_CACHE["mtime"] = st.st_mtime
+            found_adm = None
+            found_talk = None
+            with open(bot_env.ENV_FILE, "r", encoding="utf-8-sig") as fh:
+                for ln in fh:
+                    item = bot_env._parse_line(ln)
+                    if not item:
+                        continue
+                    if item[0] == "ADMIN_GROUP_ALWAYS_REPLY":
+                        found_adm = item[1]
+                    elif item[0] == "BOT_TALKATIVENESS":
+                        found_talk = item[1]
+            _LIVE_ADMIN_REPLY_CACHE["val"] = found_adm
+            _LIVE_ADMIN_REPLY_CACHE["talk"] = found_talk
+    except OSError:
+        pass
+
+
+def _admin_group_always_reply_enabled() -> bool:
+    """Hot-reload ADMIN_GROUP_ALWAYS_REPLY from bot.env (fallback to process env)."""
+    _refresh_live_env_cache()
+    raw = _LIVE_ADMIN_REPLY_CACHE["val"]
+    if raw is None:
+        raw = os.environ.get("ADMIN_GROUP_ALWAYS_REPLY", "0")
+    return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def _get_live_talkativeness() -> int:
+    """Hot-reload BOT_TALKATIVENESS (0..100, default 50) from bot.env."""
+    _refresh_live_env_cache()
+    raw = _LIVE_ADMIN_REPLY_CACHE["talk"]
+    if raw is None:
+        raw = os.environ.get("BOT_TALKATIVENESS", "50")
+    try:
+        return max(0, min(100, int(float(str(raw).strip()))))
+    except (TypeError, ValueError):
+        return 50
+
+
+def _talkativeness_multipliers(level: int) -> tuple[bool, float, float, float]:
+    """Return `(enabled, gap_mult, quota_mult, conv_win_mult)` for level 0..100 (50 = 1.0x)."""
+    t = max(0, min(100, int(level)))
+    if t <= 0:
+        return False, 999.0, 0.0, 0.0
+    if t <= 50:
+        gap_mult = 1.0 + ((50 - t) / 50.0) * 1.4
+        quota_mult = 0.35 + (t / 50.0) * 0.65
+        conv_win_mult = 0.5 + (t / 50.0) * 0.5
+    else:
+        gap_mult = 1.0 - ((t - 50) / 50.0) * 0.75
+        quota_mult = 1.0 + ((t - 50) / 50.0) * 2.5
+        conv_win_mult = 1.0 + ((t - 50) / 50.0) * 1.5
+    return True, gap_mult, quota_mult, conv_win_mult
 
 
 def inspect_latest_sender_message(
@@ -1888,10 +1982,14 @@ def main():
         )
 
     def is_in_active_convo(group_id):
+        talk_lv = _get_live_talkativeness()
+        talk_on, _, _, conv_win_mult = _talkativeness_multipliers(talk_lv)
+        if not talk_on:
+            return False
         now = time.time()
         with state_lock:
             last_ts = last_bot_spoke_ts.get(group_id, 0.0)
-        return last_ts > 0 and (now - last_ts) < ACTIVE_CONV_WINDOW_SECS
+        return last_ts > 0 and (now - last_ts) < (ACTIVE_CONV_WINDOW_SECS * conv_win_mult)
 
     admin_group_last_seen = {}
 
@@ -1906,26 +2004,48 @@ def main():
         return ts > 0.0 and (now - ts) <= ADMIN_PRESENCE_WINDOW_SECS
 
     def can_ambient_bubble(group_id, in_convo=False, admin_active=False):
+        talk_lv = _get_live_talkativeness()
+        talk_on, gap_mult, quota_mult, _ = _talkativeness_multipliers(talk_lv)
+        if not talk_on:
+            return False
         now = time.time()
-        eff_conv_gap = (
-            max(10.0, ACTIVE_CONV_MIN_GAP_SECS * 0.5)
-            if admin_active
-            else ACTIVE_CONV_MIN_GAP_SECS
-        )
-        eff_conv_max = (
-            ACTIVE_CONV_MAX_PER_WINDOW * 2
-            if (admin_active and ACTIVE_CONV_MAX_PER_WINDOW > 0)
+        if ACTIVE_CONV_MIN_GAP_SECS <= 0:
+            eff_conv_gap = 0.0
+        else:
+            scaled_conv_gap = ACTIVE_CONV_MIN_GAP_SECS * gap_mult
+            eff_conv_gap = (
+                max(6.0, scaled_conv_gap * 0.5)
+                if admin_active
+                else max(1.0, scaled_conv_gap)
+            )
+        scaled_conv_max = (
+            max(1, int(round(ACTIVE_CONV_MAX_PER_WINDOW * quota_mult)))
+            if ACTIVE_CONV_MAX_PER_WINDOW > 0
             else ACTIVE_CONV_MAX_PER_WINDOW
         )
-        eff_min_gap = (
-            max(25.0, AMBIENT_MIN_GAP_SECS * 0.35)
-            if admin_active
-            else AMBIENT_MIN_GAP_SECS
+        eff_conv_max = (
+            scaled_conv_max * 2
+            if (admin_active and scaled_conv_max > 0)
+            else scaled_conv_max
+        )
+        if AMBIENT_MIN_GAP_SECS <= 0:
+            eff_min_gap = 0.0
+        else:
+            scaled_min_gap = AMBIENT_MIN_GAP_SECS * gap_mult
+            eff_min_gap = (
+                max(10.0, scaled_min_gap * 0.35)
+                if admin_active
+                else max(2.0, scaled_min_gap)
+            )
+        scaled_max_win = (
+            max(1, int(round(AMBIENT_MAX_PER_WINDOW * quota_mult)))
+            if AMBIENT_MAX_PER_WINDOW > 0
+            else AMBIENT_MAX_PER_WINDOW
         )
         eff_max_win = (
-            AMBIENT_MAX_PER_WINDOW * 2
-            if (admin_active and AMBIENT_MAX_PER_WINDOW > 0)
-            else AMBIENT_MAX_PER_WINDOW
+            scaled_max_win * 2
+            if (admin_active and scaled_max_win > 0)
+            else scaled_max_win
         )
         with state_lock:
             hist = [
@@ -2153,9 +2273,12 @@ def main():
                     sender_id,
                 )
 
-        # Always record user interaction for per-user long-term memory (never leak local paths)
-        mem_text = clean_body
-        if not mem_text and has_current_images:
+        is_deferred_batch = bool(is_qq_group and "[限流积压汇总]" in (clean_body or ""))
+
+        # Always record user interaction for per-user long-term memory (never leak local paths).
+        # Skip synthetic [限流积压汇总] wrappers because ws-guard already recorded each message individually.
+        mem_text = "" if is_deferred_batch else clean_body
+        if not mem_text and not is_deferred_batch and has_current_images:
             mem_text = "[发送了图片/表情包]"
         if mem_text:
             user_memory.record_chat_message(
@@ -2194,8 +2317,12 @@ def main():
             soft_call_on and (not called_by_name) and body_soft_calls_bot(combined_body)
         )
 
+        admin_always_reply = bool(
+            is_qq_group and is_admin and _admin_group_always_reply_enabled()
+        )
         directly_addressed = (
             (not is_qq_group)
+            or admin_always_reply
             or meta["mentioned_bot"]
             or meta["replied_to_bot"]
             or called_by_name
@@ -2255,8 +2382,6 @@ def main():
                 or is_admin_recently_active(chat_id, bool(meta.get("admin_recently_active")))
             )
         )
-
-        is_deferred_batch = bool(is_qq_group and "[限流积压汇总]" in (clean_body or ""))
 
         # Ambient group chat fast silent filters (zero latency, zero token waste)
         if is_qq_group and not directly_addressed and not repeat_offer and not is_deferred_batch:
@@ -2485,6 +2610,8 @@ def main():
         if is_qq_group:
             if is_deferred_batch:
                 mode_label = "限流汇总"
+            elif admin_always_reply:
+                mode_label = "主人必回"
             elif directly_addressed:
                 mode_label = "管理员点名" if is_admin else "点名"
             elif repeat_offer:
@@ -2692,21 +2819,43 @@ def main():
                     )
 
         if is_qq_group:
+            talk_lv = _get_live_talkativeness()
             mode_tag, mode_body = "", ""
             if is_deferred_batch:
                 mode_tag = "群聊触发状态"
+                _batch_has_admin = bool(
+                    _admin_group_always_reply_enabled()
+                    and ADMIN_QQ_IDS
+                    and any(f"({aid})" in (clean_body or "") for aid in ADMIN_QQ_IDS)
+                )
                 mode_body = (
                     "刚才因群聊频率限制，系统把限流期间的群消息攒到一起现在统一发给你。"
                     "请快速扫一遍这一批消息，自行把握有没有值得回复的内容：有想回的挑重点简短回一句即可（不需要逐条回答）；"
-                    "如果话题已经过去、没什么意思、或者你不想搭理，就直接严格只输出 NO_REPLY。"
+                    + (
+                        "【强规则·主人发言必回】这批消息中包含主人（管理员）的发言，已开启「管理员每次发言必回」，请务必自然回应主人，严禁输出 NO_REPLY！"
+                        if _batch_has_admin
+                        else "如果话题已经过去、没什么意思、或者你不想搭理，就直接严格只输出 NO_REPLY。"
+                    )
+                )
+            elif admin_always_reply:
+                mode_tag = "群聊触发状态"
+                mode_body = (
+                    "【强规则·主人发言必回】当前是主人（管理员）在群里发言，且已开启「群聊中主人发言必回」选项。"
+                    "无论主人有没有 @你、有没有叫你、说得长短或发的是表情/图片，你本轮都**必须自然、简短地给出回应，严禁输出 NO_REPLY 或保持沉默**！"
                 )
             elif directly_addressed:
                 mode_tag = "群聊触发状态"
                 if is_admin:
                     mode_body = "主人在群里 @了你 / 回复了你 / 叫了你的名字。一般自然回应一句即可；但如果只是随口提及、无意义刷屏或你此刻不想接话，也可以只输出 NO_REPLY。"
                 else:
+                    if talk_lv <= 25:
+                        addr_desire = "（当前发言欲望偏低/高冷：无聊、敷衍或不想搭理的 @ 直接输出 NO_REPLY）"
+                    elif talk_lv >= 75:
+                        addr_desire = "（当前发言欲望较高/热情：除非恶意骚扰或刷屏，尽量友好有趣地简短回应）"
+                    else:
+                        addr_desire = ""
                     mode_body = (
-                        "当前群友 @了你 / 回复了你 / 叫了你的名字。注意：**即使被 @ 也绝不是必须回复**，你有完全自主权决定回不回。"
+                        f"当前群友 @了你 / 回复了你 / 叫了你的名字{addr_desire}。注意：**即使被 @ 也绝不是必须回复**，你有完全自主权决定回不回。"
                         "只有真正有意思、认真提问、或你想搭理对方时才简短回复；"
                         "如果觉得无聊、敷衍、刷屏 @、反复骚扰、嘴臭挑衅、单纯艾特着玩、或你纯粹不想理这个人，就直接严格只输出 NO_REPLY（不想再看到此人可输出 [[IGNORE:对方QQ号 mins=60 reason=\"原因\"]]，同样不会打扰群聊）。"
                     )
@@ -2730,14 +2879,22 @@ def main():
                 mode_body = "对方提到了猫系相关词但没 @你。结合近期群聊上下文判断：像是在喊你、说你，就得体地回一句；明显在聊真猫或在跟别人说话，就严格只输出 NO_REPLY。"
             elif in_recent_convo:
                 mode_tag = "群聊监听状态"
-                if admin_active_in_group:
-                    mode_body = "你刚才在这个群里说过话，而且主人现在也在群里在线聊天，你心情不错、更愿意多搭两句。有人接你的话、接梗、或主人在聊相关话题时，可以自然顺着聊下去；话说到头了或大家转去别的话题再输出 NO_REPLY。"
+                if admin_active_in_group or talk_lv >= 70:
+                    mode_body = "你刚才在这个群里说过话，当前发言欲望较高。有人接你的话、接梗或顺着话题聊时，积极自然地顺着接一句简短的话；话彻底说到头了或转去敏感/吵架话题再输出 NO_REPLY。"
+                elif talk_lv <= 30:
+                    mode_body = "你刚才在这个群里说过话，但当前发言欲望偏低（安静克制）。除非对方明确在追问你，否则直接输出 NO_REPLY 把收尾留给别人。"
                 else:
                     mode_body = "你刚才在这个群里说过话。群友在接你的话、接你的梗或追问你（含用表情包接），可以顺着接着聊，但不用每句都接：话说到头了、对方只是在收尾、群友自己聊别的或开始抬杠，就严格只输出 NO_REPLY，把最后一句留给别人很正常。"
             else:
                 mode_tag = "群聊监听状态"
                 if is_admin:
                     mode_body = "主人正在群里发消息（虽然没 @你）。看到主人在线聊天，你心情明显更好、发言欲望比平时高很多：只要主人说的话能顺手接一句、捧个场、吐槽一下或自然互动，就冒泡回一句短的；只有实在插不上嘴的纯刷屏或转述才输出 NO_REPLY。"
+                elif talk_lv >= 85:
+                    mode_body = f"群友正在自由聊天（当前发言欲望设为 {talk_lv}/100 · 超活跃水群档）。你现在非常爱凑热闹、接话欲拉满！只要不是吵架、敏感雷区或完全无法理解的纯乱码，看到大家聊游戏、日常、玩梗、吐槽或发图，都尽量自然插一句简短有趣的吐槽或互动，不用憋着回 NO_REPLY。"
+                elif talk_lv >= 65:
+                    mode_body = f"群友正在自由聊天（当前发言欲望设为 {talk_lv}/100 · 活泼爱接话档）。你今天心情不错、比较健谈：看到大家聊感兴趣的话题、游戏、日常吐槽、好玩的梗或有趣的图，只要能顺手接上话头或捧个场，就积极冒泡插一句短的；纯流水账、吵架和雷区话题输出 NO_REPLY。"
+                elif talk_lv <= 30:
+                    mode_body = f"这是群友的自由聊天，并未 @你（当前发言欲望设为 {talk_lv}/100 · 安静高冷档）。请保持极度克制，几乎所有闲聊都直接严格只输出 NO_REPLY；只有极其罕见地戳中核心兴趣或有人公开提问无人解答时才简短回一句。"
                 elif admin_active_in_group:
                     mode_body = "虽然没 @你，但主人现在也在这个群里在线聊天，你心情比较活跃、发言欲望比平时更高。看到主人在参与的话题、能接的话头、好玩的梗、离谱发言或有趣的图，可以更积极自然地冒泡插一句短的；实在无聊、流水账或吵架雷区再输出 NO_REPLY。"
                 else:
@@ -2757,11 +2914,17 @@ def main():
                     is_first_turn = True
 
         # Inject session continuity (first turn only) + L0/L2 long-term memories (strictly public-only in groups!)
+        # For [限流积压汇总], strip the synthetic header line so boilerplate words like "刚才" don't trigger false time clues.
+        mem_query = clean_body
+        if is_deferred_batch and clean_body:
+            _batch_lines = clean_body.splitlines()
+            if _batch_lines and "[限流积压汇总]" in _batch_lines[0]:
+                mem_query = "\n".join(_batch_lines[1:]).strip()
         dm_group_names = get_group_name_map() if (is_admin and not is_qq_group) else None
         mem_blocks = user_memory.build_prompt_memory_blocks(
             sender_id=sender_id,
             sender_name=sender_name,
-            query=clean_body,
+            query=mem_query,
             is_group=is_qq_group,
             group_id=chat_id if is_qq_group else "",
             peer_users=meta.get("recent_peers") if is_qq_group else None,
@@ -2771,7 +2934,7 @@ def main():
             napcat_recent_lines=meta.get("recent_lines") if is_qq_group else None,
             is_admin=is_admin,
             group_names=dm_group_names,
-            current_user_text=clean_body,
+            current_user_text=mem_query,
         )
         safe_continuity_block = _sanitize_injected_memory_block(mem_blocks.get("continuity_block"))
         safe_memory_block = _sanitize_injected_memory_block(mem_blocks.get("memory_block"))

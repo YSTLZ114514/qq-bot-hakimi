@@ -114,6 +114,22 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256((str(token) + ".napcat").encode("utf-8")).hexdigest()
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+
+
+def _urlopen_smart(req_or_url, timeout: float = 2.5):
+    """Bypass system HTTP proxies for loopback URLs (127.0.0.1 / localhost)."""
+    url = req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    if host in _LOOPBACK_HOSTS:
+        return _NO_PROXY_OPENER.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
 def _raw_http_json(
     url: str,
     method: str = "GET",
@@ -130,7 +146,7 @@ def _raw_http_json(
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_smart(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return True, (json.loads(raw) if raw.strip() else {}), resp.status
     except urllib.error.HTTPError as e:
@@ -360,7 +376,7 @@ def open_sse(path: str, timeout: float = 15.0):
             method="GET",
         )
         try:
-            return urllib.request.urlopen(req, timeout=timeout)
+            return _urlopen_smart(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
             code = getattr(exc, "code", 0)
             try:

@@ -256,6 +256,58 @@ def _float_env(name, default):
 AMBIENT_MAX_PER_HOUR = _int_env("GUARD_AMBIENT_MAX_PER_HOUR", 20)
 # Window (secs) during which an admin who spoke in a group counts as "present/chatting", boosting liveliness
 ADMIN_PRESENCE_WINDOW_SECS = max(0.0, _float_env("ADMIN_PRESENCE_WINDOW_SECS", 600.0))
+# When enabled, every group message from an admin is treated as priority (never skipped/ignored)
+ADMIN_GROUP_ALWAYS_REPLY = _env_flag("ADMIN_GROUP_ALWAYS_REPLY", "0")
+# Unified AI speaking desire / talkativeness knob (0 = addressed-only, 50 = default 1.0x, 100 = ultra-chatty)
+BOT_TALKATIVENESS = max(0, min(100, _int_env("BOT_TALKATIVENESS", 50)))
+
+
+def _set_talkativeness_runtime(level: int) -> int:
+    global BOT_TALKATIVENESS
+    clamped = max(0, min(100, int(level)))
+    bot_env.upsert_env_key("BOT_TALKATIVENESS", str(clamped))
+    BOT_TALKATIVENESS = clamped
+    return clamped
+
+
+def compute_talkativeness_factors(level: int) -> dict:
+    """Map BOT_TALKATIVENESS (0..100, 50=neutral 1.0x) to smooth rate/window multipliers."""
+    t = max(0, min(100, int(level)))
+    if t <= 0:
+        return {
+            "level": 0,
+            "enabled": False,
+            "gap_mult": 999.0,
+            "quota_mult": 0.0,
+            "conv_win_mult": 0.0,
+            "disable_backoff": False,
+            "tier_label": "高冷闭嘴（仅点名才回）",
+        }
+    if t <= 50:
+        gap_mult = 1.0 + ((50 - t) / 50.0) * 1.4          # 2.4x at t=1 -> 1.0x at t=50
+        quota_mult = 0.35 + (t / 50.0) * 0.65              # 0.36x at t=1 -> 1.0x at t=50
+        conv_win_mult = 0.5 + (t / 50.0) * 0.5             # 0.51x at t=1 -> 1.0x at t=50
+    else:
+        gap_mult = 1.0 - ((t - 50) / 50.0) * 0.75          # 1.0x at t=50 -> 0.25x at t=100
+        quota_mult = 1.0 + ((t - 50) / 50.0) * 2.5         # 1.0x at t=50 -> 3.5x at t=100
+        conv_win_mult = 1.0 + ((t - 50) / 50.0) * 1.5      # 1.0x at t=50 -> 2.5x at t=100
+    if t <= 30:
+        tier_label = "安静高冷"
+    elif t <= 64:
+        tier_label = "自然均衡"
+    elif t <= 84:
+        tier_label = "活泼爱接话"
+    else:
+        tier_label = "超活跃水群王"
+    return {
+        "level": t,
+        "enabled": True,
+        "gap_mult": round(gap_mult, 4),
+        "quota_mult": round(quota_mult, 4),
+        "conv_win_mult": round(conv_win_mult, 4),
+        "disable_backoff": t >= 85,
+        "tier_label": tier_label,
+    }
 # Group reply pacing (debounce/coalesce delay in seconds, 0 = disabled) & hard per-minute/per-hour caps across all groups
 GROUP_PACE_MIN_SECS = max(0.0, _float_env("GUARD_GROUP_PACE_MIN_SECS", 4.0))
 GROUP_PACE_MAX_SECS = max(GROUP_PACE_MIN_SECS, _float_env("GUARD_GROUP_PACE_MAX_SECS", 5.5))
@@ -291,6 +343,7 @@ _LIVE_ENV_MTIME = None
 def _maybe_reload_live_guard_flags():
     """Hot-reload live group whitelist, ambient listen, pacing, rate-limit & silent notice flags when bot.env changes."""
     global AMBIENT_LISTEN_ENABLED, GROUP_WHITELIST_ENABLED, GROUP_WHITELIST_IDS, SILENT_IDLE_RESET
+    global ADMIN_GROUP_ALWAYS_REPLY, BOT_TALKATIVENESS
     global GROUP_PACE_MIN_SECS, GROUP_PACE_MAX_SECS, GROUP_MAX_PER_MIN, GROUP_MAX_PER_HOUR
     global SPLIT_REPLY_ENABLED, SPLIT_REPLY_MIN_CHARS, SPLIT_REPLY_MAX_PARTS
     global _LIVE_ENV_LAST_CHECK, _LIVE_ENV_MTIME
@@ -323,6 +376,11 @@ def _maybe_reload_live_guard_flags():
         return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
 
     new_ambient = _to_flag("GUARD_AMBIENT_LISTEN", "1")
+    new_admin_always = _to_flag("ADMIN_GROUP_ALWAYS_REPLY", "0")
+    try:
+        new_talk = max(0, min(100, int(float(str(parsed.get("BOT_TALKATIVENESS", BOT_TALKATIVENESS)).strip()))))
+    except ValueError:
+        new_talk = BOT_TALKATIVENESS
     new_wl_enabled = _to_flag("GROUP_WHITELIST_ENABLED", "0")
     new_wl_ids = {
         x.strip()
@@ -357,6 +415,8 @@ def _maybe_reload_live_guard_flags():
         new_split_max = SPLIT_REPLY_MAX_PARTS
     if (
         new_ambient != AMBIENT_LISTEN_ENABLED
+        or new_admin_always != ADMIN_GROUP_ALWAYS_REPLY
+        or new_talk != BOT_TALKATIVENESS
         or new_wl_enabled != GROUP_WHITELIST_ENABLED
         or new_wl_ids != GROUP_WHITELIST_IDS
         or new_silent_idle != SILENT_IDLE_RESET
@@ -369,6 +429,8 @@ def _maybe_reload_live_guard_flags():
         or new_split_max != SPLIT_REPLY_MAX_PARTS
     ):
         AMBIENT_LISTEN_ENABLED = new_ambient
+        ADMIN_GROUP_ALWAYS_REPLY = new_admin_always
+        BOT_TALKATIVENESS = new_talk
         GROUP_WHITELIST_ENABLED = new_wl_enabled
         GROUP_WHITELIST_IDS = new_wl_ids
         SILENT_IDLE_RESET = new_silent_idle
@@ -382,6 +444,8 @@ def _maybe_reload_live_guard_flags():
         log(
             f"Hot-reloaded live flags from bot.env: "
             f"ambient_listen={AMBIENT_LISTEN_ENABLED}, "
+            f"talkativeness={BOT_TALKATIVENESS}, "
+            f"admin_group_always_reply={ADMIN_GROUP_ALWAYS_REPLY}, "
             f"group_whitelist={GROUP_WHITELIST_ENABLED} ({len(GROUP_WHITELIST_IDS)} groups), "
             f"silent_idle_reset={SILENT_IDLE_RESET}, "
             f"group_pace={GROUP_PACE_MIN_SECS:.1f}-{GROUP_PACE_MAX_SECS:.1f}s, "
@@ -1191,24 +1255,47 @@ class AmbientGate:
         fingerprints=(),
         admin_present: bool = False,
         commit: bool = True,
+        talkativeness: int = 50,
     ) -> tuple:
         """Decide (and on commit=True record) one ambient dispatch. Returns (ok, reason)."""
-        counts_image = bool(
-            image_only and self.image_budget and not self.in_convo(chat_key, now)
+        tf = compute_talkativeness_factors(talkativeness)
+        if not tf["enabled"]:
+            return False, "talkativeness_zero"
+
+        eff_conv_secs = self.image_convo_secs * tf["conv_win_mult"]
+        in_img_convo = (
+            self.last_bot_spoke.get(chat_key, 0.0) > 0
+            and (now - self.last_bot_spoke.get(chat_key, 0.0)) < eff_conv_secs
         )
+        counts_image = bool(image_only and self.image_budget and not in_img_convo)
         if counts_image:
             ok, reason = self._image_check(chat_key, now, list(fingerprints or ()), commit=commit)
             if not ok:
                 return False, reason
         last = self.last_dispatch.get(chat_key, 0.0)
-        base_gap = self.current_gap(chat_key)
-        eff_gap = max(12.0, base_gap * 0.45) if (admin_present and base_gap > 0) else base_gap
+        if tf["disable_backoff"]:
+            base_gap = self.base_gap * tf["gap_mult"]
+        else:
+            base_gap = self.current_gap(chat_key) * tf["gap_mult"]
+        min_adm_gap = 6.0 if tf["level"] >= 85 else 12.0
+        eff_gap = max(min_adm_gap, base_gap * 0.45) if (admin_present and base_gap > 0) else base_gap
         if last > 0 and (now - last) < eff_gap:
             return False, "gap"
-        bypass_hour_cap = bool(self.active_conv_unlimited and self.in_active_convo(chat_key, now))
+        eff_act_secs = self.active_conv_secs * tf["conv_win_mult"]
+        in_act_convo = (
+            eff_act_secs > 0
+            and self.last_bot_spoke.get(chat_key, 0.0) > 0
+            and (now - self.last_bot_spoke.get(chat_key, 0.0)) < eff_act_secs
+        )
+        bypass_hour_cap = bool(self.active_conv_unlimited and in_act_convo)
         hist = self.dispatch_hist[chat_key]
         self._trim(hist, now, 3600.0)
-        eff_max_hour = (self.max_per_hour * 2) if (admin_present and self.max_per_hour > 0) else self.max_per_hour
+        scaled_hour = (
+            max(1, int(round(self.max_per_hour * tf["quota_mult"])))
+            if self.max_per_hour > 0
+            else 0
+        )
+        eff_max_hour = (scaled_hour * 2) if (admin_present and scaled_hour > 0) else scaled_hour
         if not bypass_hour_cap and eff_max_hour > 0 and len(hist) >= eff_max_hour:
             if commit and now - self._cap_logged_at.get(chat_key, 0.0) > 600:
                 self._cap_logged_at[chat_key] = now
@@ -1356,12 +1443,16 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
         and (not direct_name)
         and any(c in low for c in SOFT_CALL_CUES)
     )
-    is_admin_cmd = uid in ADMIN_QQ_IDS and plain.startswith("/")
+    is_admin_sender = bool(uid and uid in ADMIN_QQ_IDS)
+    is_admin_cmd = is_admin_sender and plain.startswith("/")
+    admin_always = bool(ADMIN_GROUP_ALWAYS_REPLY and is_admin_sender)
 
     res["mentioned_other_only"] = bool(
         mentioned_other and not mentioned_bot and not replied_to_bot and not direct_name
     )
-    res["priority"] = bool(mentioned_bot or replied_to_bot or direct_name or is_admin_cmd)
+    res["priority"] = bool(
+        mentioned_bot or replied_to_bot or direct_name or is_admin_cmd or admin_always
+    )
     res["soft_call"] = bool(soft_cue)
 
     low_signal_text = signal_filter.is_low_signal_text(plain)
@@ -1705,6 +1796,7 @@ class GuardBridge:
             fingerprints=info.get("image_fps") or (),
             admin_present=admin_here,
             commit=commit,
+            talkativeness=BOT_TALKATIVENESS,
         )
         if not ok and reason.startswith("image"):
             log(f"Skipped unaddressed picture in {chat_key} ({reason})")
@@ -2229,6 +2321,7 @@ class GuardBridge:
             in_ctx = {
                 "is_group": False,
                 "is_dm": True,
+                "sub_type": str(obj.get("sub_type") or ""),
                 "group_id": "",
                 "user_id": uid,
                 "chat_key": f"dm:{uid}",
@@ -2260,6 +2353,35 @@ class GuardBridge:
             )
             if not plain and not has_media:
                 return
+            # Instant 0-Token Admin DM command for BOT_TALKATIVENESS (/发言欲望 [0-100])
+            if uid in ADMIN_QQ_IDS and plain:
+                _m_talk = re.match(r"^[/!！]?(?:发言欲望|说话欲望|活跃度|话痨度)(?:\s+(-?\d+))?\s*$", plain)
+                if _m_talk:
+                    _maybe_reload_live_guard_flags()
+                    if _m_talk.group(1) is not None:
+                        new_lv = _set_talkativeness_runtime(int(_m_talk.group(1)))
+                        tf = compute_talkativeness_factors(new_lv)
+                        reply_msg = (
+                            f"✅ 已将 AI 发言欲望调整为 {new_lv}/100（{tf['tier_label']}），已实时生效！\n"
+                            "参考档位：0=仅点名才回｜25=安静高冷｜50=自然均衡｜75=活泼爱接话｜95=超活跃话痨"
+                        )
+                    else:
+                        tf = compute_talkativeness_factors(BOT_TALKATIVENESS)
+                        reply_msg = (
+                            f"💬 当前 AI 发言欲望：{BOT_TALKATIVENESS}/100（{tf['tier_label']}）\n"
+                            "发送「/发言欲望 75」可随时实时调整（0~100，无需重启）：\n"
+                            "• 0：高冷闭嘴（仅 @/点名才回）\n"
+                            "• 25：安静慢热（少插嘴、省流）\n"
+                            "• 50：自然均衡（默认）\n"
+                            "• 75：活泼爱接话（积极接梗互动）\n"
+                            "• 95：超活跃水群王"
+                        )
+                    threading.Thread(
+                        target=_napcat_http_post,
+                        args=("/send_private_msg", {"user_id": int(uid), "message": reply_msg}),
+                        daemon=True,
+                    ).start()
+                    return
             if plain.startswith("/"):
                 cmd_word = plain.lower().split(None, 1)[0]
                 if cmd_word in ("/compact", "/compress"):
@@ -2343,7 +2465,7 @@ class GuardBridge:
                 await self.client_ws.send_text(raw)
                 return
 
-            if repeat == "skip":
+            if repeat == "skip" and not (ADMIN_GROUP_ALWAYS_REPLY and info["user_id"] in ADMIN_QQ_IDS):
                 # Just another copy of a chain: nothing new for the model to answer
                 self.record_skipped(info)
                 return
@@ -2841,7 +2963,7 @@ async def _memory_sleep_loop():
     """Periodically check and run the overnight Sleep memory maintenance cycle."""
     try:
         while True:
-            await asyncio.sleep(1800.0)
+            await asyncio.sleep(300.0)
             try:
                 sleep_on = _plugin_enabled("memory_sleep")
                 keep_cleanup = bool(

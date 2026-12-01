@@ -409,7 +409,8 @@ class TestWebUITokensAPI(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def _get(self, path):
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{self.port}{path}", timeout=5) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
 
     def _post(self, path, payload=None):
@@ -420,7 +421,8 @@ class TestWebUITokensAPI(unittest.TestCase):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5) as r:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
 
     def test_tokens_endpoints(self):

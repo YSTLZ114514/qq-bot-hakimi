@@ -399,6 +399,7 @@ export async function mount(container, ctx) {
                 <label class="form-group">
                   <span class="text-xs text-muted">超预算触发动作</span>
                   <select class="select" name="over_budget_action">
+                    <option value="switch_agy" ${cfg.over_budget_action === 'switch_agy' ? 'selected' : ''}>自动切换 Antigravity CLI (agy)（$300/总限额无缝续跑）</option>
                     <option value="downgrade" ${cfg.over_budget_action === 'downgrade' ? 'selected' : ''}>自动降级省钱模型（推荐）</option>
                     <option value="pause_group" ${cfg.over_budget_action === 'pause_group' ? 'selected' : ''}>暂停群聊（管理员私聊保留）</option>
                     <option value="pause_all" ${cfg.over_budget_action === 'pause_all' ? 'selected' : ''}>暂停全部非管理员会话</option>
@@ -808,8 +809,41 @@ export async function mount(container, ctx) {
             ? '<span class="badge badge-sm badge-success">预算正常</span>'
             : '<span class="badge badge-sm">未设上限</span>';
 
+      const bk = billing.backend || {};
+      const isAgy = Boolean(bk.is_using_agy);
+      const agyReady = Boolean(bk.agy_available);
+      const autoSwitchOn = cfg.over_budget_action === 'switch_agy';
+
       return `
         <section class="stack">
+          <div class="card">
+            <div class="card-body row-between" style="flex-wrap:wrap;gap:12px;">
+              <div class="stack-xs">
+                <div class="row-sm" style="align-items:center;flex-wrap:wrap;">
+                  <span class="text-sm font-medium">当前模型来源：</span>
+                  <span class="badge ${isAgy ? 'badge-primary' : 'badge-success'}">${escapeHtml(bk.backend_label || (isAgy ? 'Antigravity CLI (agy)' : 'Gemini API'))}</span>
+                  <span class="badge badge-sm ${agyReady ? 'badge-success' : 'badge-warning'}" title="${escapeHtml(bk.agy_reason || '')}">
+                    本地 agy CLI：${agyReady ? '已就绪' : '未检测到'}
+                  </span>
+                  <span class="badge badge-sm ${autoSwitchOn ? 'badge-primary' : ''}">
+                    $300 / 总限额自动切 agy：${autoSwitchOn ? '已开启' : '未开启'}
+                  </span>
+                </div>
+                <div class="text-xs text-muted">
+                  ${agyReady
+                    ? `可执行路径：<code>${escapeHtml(bk.agy_path || 'agy')}</code> · 达到总预算或 Vertex $300 Spend Cap 时可自动无缝切换并重启。`
+                    : `${escapeHtml(bk.agy_reason || '未找到 agy CLI')}（安装并登录后可一键或到额自动切换）`}
+                </div>
+              </div>
+              <div class="row-sm" style="flex-wrap:wrap;">
+                ${!autoSwitchOn ? `<button class="btn btn-sm btn-secondary" id="bill-btn-enable-auto-agy">开启 $300 到额自动切 agy</button>` : ''}
+                <button class="btn btn-sm ${isAgy ? 'btn-secondary' : 'btn-primary'}" id="bill-btn-switch-backend" data-target-backend="${isAgy ? 'gemini_api' : 'agy'}">
+                  ${isAgy ? '切回 Gemini API (Vertex)' : '立即切换为 agy CLI'}
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div class="kpi-strip">
             <div class="kpi">
               <span class="kpi-label">API 费用 · ${escapeHtml(dashboard.range_label || '')}</span>
@@ -1142,6 +1176,35 @@ export async function mount(container, ctx) {
 
     mainEl.querySelectorAll('#bill-kpi-credit, #bill-kpi-budget, #bill-kpi-report').forEach((el) => {
       el.addEventListener('click', () => openBillingDrawer());
+    });
+
+    mainEl.querySelector('#bill-btn-enable-auto-agy')?.addEventListener('click', async () => {
+      try {
+        await apiPut('/api/billing/config', { over_budget_action: 'switch_agy' });
+        showToast('已开启「达 $300 / 总预算自动切换 Antigravity CLI (agy)」', 'success');
+        await fetchDashboard({ loadSelectedDetail: false });
+      } catch (e) {
+        showToast(`设置失败：${e.message || e}`, 'error');
+      }
+    });
+
+    mainEl.querySelector('#bill-btn-switch-backend')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const target = btn?.dataset?.targetBackend || 'agy';
+      const label = target === 'agy' ? 'Antigravity CLI (agy)' : 'Gemini API (Vertex)';
+      if (!window.confirm(`将把模型来源切换为 ${label}（LLM_BACKEND=${target}），并自动重启机器人以立即生效。确认继续吗？`)) {
+        return;
+      }
+      btn.disabled = true;
+      try {
+        await apiPost('/api/billing/switch-backend', { backend: target, restart: true });
+        showToast(`已切换为 ${label}，机器人正在重启（约 5 秒后恢复）`, 'success');
+        await fetchDashboard({ loadSelectedDetail: false });
+      } catch (err) {
+        showToast(`切换失败：${err.message || err}`, 'error');
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     bindChartHover(mainEl, '#tok-main-chart-wrap', '#tok-main-chart-readout', mainTrend, '将鼠标移到柱上查看各时段消耗构成');

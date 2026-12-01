@@ -752,6 +752,13 @@ def sync_from_cc_log(
                         )
 
                     for c in candidates:
+                        # Gemini API backend (`gem_*` sessions) already records 100% of real HTTP 200
+                        # turns with precision='exact'. Backfilling cc-connect's repeated `estimate=`
+                        # log lines for silent fast-filtered `gem_*` turns creates phantom unknown-model
+                        # rows and inflates billing.
+                        if str(c.get("agent_session_id") or "").startswith("gem_"):
+                            skipped_exact_dup += 1
+                            continue
                         # Check if live wrapper already captured this exact turn
                         is_dup = False
                         for ex_asid, ex_ts, ex_tot in exact_by_key.get(c["session_key"], ()):

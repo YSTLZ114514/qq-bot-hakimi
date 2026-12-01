@@ -19,9 +19,11 @@ Run with:
 from __future__ import annotations
 
 import datetime
+import gc
 import http.server
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -128,7 +130,11 @@ class _MemoryTestBase(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        self.tmpdir.cleanup()
+        gc.collect()
+        try:
+            self.tmpdir.cleanup()
+        except OSError:
+            shutil.rmtree(self.tmpdir.name, ignore_errors=True)
 
     # -- Direct SQLite seeding helpers for deterministic fixtures --
 
@@ -3433,8 +3439,15 @@ class TestMemoryFixesAndAdminRecap(_MemoryTestBase):
         self.assertNotIn("跳槽面试", res_dm["combined_block"])
 
     def test_admin_dm_cross_group_daily_recap_and_group_highlights(self) -> None:
-        now = db.now_ts()
-        today_ymd = db.today_str(now)
+        real_now = db.now_ts()
+        today_ymd = db.today_str(real_now)
+        today_start = int(
+            datetime.datetime.strptime(today_ymd, "%Y-%m-%d")
+            .replace(tzinfo=db.TZ_CN)
+            .timestamp()
+        )
+        # Ensure `now - 600` still lands on `today_ymd` even when tests run at 00:00-00:10 BJT
+        now = max(real_now, today_start + 900)
         admin_id = "9000001"
         group_names = {"800001": "AI技术交流群", "800002": "理财讨论群"}
 
@@ -4692,6 +4705,47 @@ class TestMemoryRegressionPaths(_MemoryTestBase):
         db.close_connections(self.db_path)
         with db.read_conn(self.db_path) as conn:
             self.assertEqual(conn.execute(sql, (mid,)).fetchone()[0], 1)
+
+
+    def test_upstream_error_and_deferred_batch_hygiene(self) -> None:
+        # [Gemini API 错误] HTTP 403 Spend cap breached must be rejected from storage
+        err_msg = '[Gemini API 错误] HTTP 403: {"error": {"code": 403, "message": "Spend cap breached"}}'
+        self.assertEqual(ingest.clean_message_for_storage(err_msg, role="assistant"), "")
+        self.assertTrue(quality_gate.is_unworthy_storage_text(err_msg, role="assistant"))
+
+        # Synthetic [限流积压汇总] wrapper block must be stripped cleanly
+        batch_msg = (
+            "[限流积压汇总] 刚才限流期间共攒下 2 条群消息（现已恢复会话，请一并查看）：\n"
+            "- 甲(10001): 你好\n"
+            "- 乙(10002): 哈哈"
+        )
+        self.assertEqual(quality_gate.strip_synthetic_blocks(batch_msg), "")
+
+    def test_sleep_final_hour_relaxed_quiet_window(self) -> None:
+        # At 05:30 (final hour of [3, 6) window), 3 mins of quiet is enough so
+        # multi-group ambient chat never permanently starves overnight maintenance.
+        dt_0530 = datetime.datetime(2026, 6, 10, 5, 30, tzinfo=db.TZ_CN)
+        ts_0530 = int(dt_0530.timestamp())
+        with db.write_tx(self.db_path) as conn:
+            db.set_meta(conn, "last_inbound_ts", str(ts_0530 - 180), updated_at=ts_0530 - 180)
+        ok, reason = sleep_mod.should_run_sleep(self.db_path, now_ts=ts_0530)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ready")
+
+    def test_consolidate_batch_scales_with_window_size_and_flushes_backlog(self) -> None:
+        with mock.patch.dict(os.environ, {"MEMORY_GROUP_WINDOW_SIZE": "40"}):
+            self.assertGreaterEqual(consolidate._default_batch_max_messages(True), 45)
+        now = db.now_ts()
+        with db.write_tx(self.db_path) as conn:
+            for i in range(65):
+                conn.execute(
+                    "INSERT INTO raw_messages(chat_key, scope, group_id, sender_uid, sender_name, role, text, ts, distilled, dedup_hash) "
+                    "VALUES ('g:999001', 'group:999001', '999001', '10001', 'A', 'user', ?, ?, 0, ?)",
+                    (f"测试群聊消息内容第{i}条喜欢玩游戏", now - 5, f"h_{i}"),
+                )
+        # Active group (last msg 5s ago, NOT idle) still appears in backlogged keys!
+        backlogged = consolidate._find_backlogged_chat_keys(db_path=self.db_path)
+        self.assertIn("g:999001", backlogged)
 
 
 if __name__ == "__main__":

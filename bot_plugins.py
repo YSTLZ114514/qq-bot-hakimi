@@ -135,6 +135,7 @@ PLUGIN_PRESETS = [
             "bili_surf": {"enabled": False},
             "owner_companion": {"enabled": False},
             "billing_guard": {"enabled": True},
+            "quiet_sleep_hours": {"enabled": True, "settings": {"mode": "deep"}},
         },
     },
     {
@@ -171,6 +172,7 @@ PLUGIN_PRESETS = [
             "bili_surf": {"enabled": False},
             "owner_companion": {"enabled": True},
             "billing_guard": {"enabled": True},
+            "quiet_sleep_hours": {"enabled": True, "settings": {"mode": "light"}},
         },
     },
     {
@@ -207,13 +209,14 @@ PLUGIN_PRESETS = [
             "bili_surf": {"enabled": True},
             "owner_companion": {"enabled": True},
             "billing_guard": {"enabled": True},
+            "quiet_sleep_hours": {"enabled": True, "settings": {"mode": "light"}},
         },
     },
     {
         "id": "full_featured",
         "name": "全功能完整模式",
         "badge": "全部开启",
-        "desc": "开启所有 20 项内置插件与默认参数，获得最完整的记忆、历史翻查、群聊互动、视觉、陪伴、B 站与计费体验。",
+        "desc": "开启所有 21 项内置插件与默认参数，获得最完整的记忆、历史翻查、群聊互动、视觉、陪伴、B 站、定时休眠与计费体验。",
         "plugins": {
             "ambient_listen": {"enabled": True},
             "soft_call_wakeup": {"enabled": True},
@@ -250,6 +253,7 @@ PLUGIN_PRESETS = [
             "bili_surf": {"enabled": True},
             "owner_companion": {"enabled": True},
             "billing_guard": {"enabled": True},
+            "quiet_sleep_hours": {"enabled": True},
         },
     },
 ]

@@ -36,6 +36,9 @@ _QUERY_CMD_RE = re.compile(r"^[/!！]?(?:账单|花费|余额|计费|日报|账�
 _DAILY_BUDGET_RE = re.compile(r"^[/!！]?(?:预算|日预算)\s+(\d+(?:\.\d+)?)\s*$")
 _MONTHLY_BUDGET_RE = re.compile(r"^[/!！]?月预算\s+(\d+(?:\.\d+)?)\s*$")
 _TOTAL_BUDGET_RE = re.compile(r"^[/!！]?总预算\s+(\d+(?:\.\d+)?)\s*$")
+_BACKEND_STATUS_RE = re.compile(r"^[/!！]?(?:后端|模型来源|当前后端|后端状态)\s*$")
+_SWITCH_AGY_RE = re.compile(r"^[/!！]?(?:切换agy|切agy|用agy|切换cli|切cli)\s*$", re.IGNORECASE)
+_SWITCH_API_RE = re.compile(r"^[/!！]?(?:切换api|切api|用api|切换vertex|切vertex)\s*$", re.IGNORECASE)
 
 
 def _admin_qq_ids() -> set[str]:
@@ -185,6 +188,66 @@ class BillingGuardPlugin(BotPlugin):
                             sys.stderr.write(f"[billing] /总预算 error: {exc}\n")
                             sys.stderr.flush()
                     threading.Thread(target=_bg_tot, args=(uid, val), daemon=True).start()
+                    return {"drop": True}
+
+                if _BACKEND_STATUS_RE.match(text):
+                    def _bg_backend(target_uid: str):
+                        try:
+                            info = billing.get_backend_info()
+                            cfg = billing.load_config()
+                            agy_st = f"已就绪（{info['agy_path']}）" if info.get("agy_available") else f"未就绪：{info.get('agy_reason')}"
+                            auto_on = "已开启" if cfg.get("over_budget_action") == "switch_agy" else f"未开启（当前超额策略：{billing.ACTION_LABELS.get(cfg.get('over_budget_action'), cfg.get('over_budget_action'))}）"
+                            msg = (
+                                f"🤖 当前模型来源：{info.get('backend_label')}\n"
+                                f"• 本地 agy CLI：{agy_st}\n"
+                                f"• 达 $300 / 总预算自动切换 agy：{auto_on}\n"
+                                "💡 快捷指令：/切换agy（切本地 CLI）｜/切换api（切 Gemini/Vertex API）"
+                            )
+                            _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": msg})
+                        except Exception as exc:
+                            sys.stderr.write(f"[billing] /后端 error: {exc}\n")
+                            sys.stderr.flush()
+                    threading.Thread(target=_bg_backend, args=(uid,), daemon=True).start()
+                    return {"drop": True}
+
+                if _SWITCH_AGY_RE.match(text):
+                    def _bg_sw_agy(target_uid: str):
+                        try:
+                            res = billing.switch_llm_backend(
+                                "agy",
+                                reason="管理员私聊指令 /切换agy",
+                                napcat_call=_napcat_post,
+                                trigger_restart=True,
+                            )
+                            if not res.get("ok"):
+                                _napcat_post(
+                                    "/send_private_msg",
+                                    {"user_id": int(target_uid), "message": f"❌ 切换 agy CLI 失败：{res.get('error')}"},
+                                )
+                        except Exception as exc:
+                            sys.stderr.write(f"[billing] /切换agy error: {exc}\n")
+                            sys.stderr.flush()
+                    threading.Thread(target=_bg_sw_agy, args=(uid,), daemon=True).start()
+                    return {"drop": True}
+
+                if _SWITCH_API_RE.match(text):
+                    def _bg_sw_api(target_uid: str):
+                        try:
+                            res = billing.switch_llm_backend(
+                                "gemini_api",
+                                reason="管理员私聊指令 /切换api",
+                                napcat_call=_napcat_post,
+                                trigger_restart=True,
+                            )
+                            if not res.get("ok"):
+                                _napcat_post(
+                                    "/send_private_msg",
+                                    {"user_id": int(target_uid), "message": f"❌ 切回 Gemini API 失败：{res.get('error')}"},
+                                )
+                        except Exception as exc:
+                            sys.stderr.write(f"[billing] /切换api error: {exc}\n")
+                            sys.stderr.flush()
+                    threading.Thread(target=_bg_sw_api, args=(uid,), daemon=True).start()
                     return {"drop": True}
 
         # 2. Enforce budget pause for non-admin messages at gateway (0 Token)

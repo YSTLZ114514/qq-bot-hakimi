@@ -539,9 +539,58 @@ def hidden_popen_kwargs(detached=False):
     return {"creationflags": flags} if flags else {}
 
 
+def upsert_env_key(key, value, path=None):
+    """Atomically insert or update a single KEY=VALUE line in bot.env while preserving comments."""
+    k = str(key or "").strip()
+    if not k:
+        raise ValueError("env key must not be empty")
+    target = ENV_FILE if path is None else path
+    lock_path = target + ".lock"
+    rendered = f"{k}={format_env_value(value)}"
+    with file_lock.file_lock(lock_path, exclusive=True, timeout=5.0):
+        lines = []
+        if os.path.isfile(target):
+            with open(target, "r", encoding="utf-8-sig") as fh:
+                lines = fh.read().splitlines()
+        replaced = False
+        new_lines = []
+        for ln in lines:
+            parsed = _parse_line(ln)
+            if parsed and parsed[0] == k:
+                if not replaced:
+                    new_lines.append(rendered)
+                    replaced = True
+                continue
+            new_lines.append(ln)
+        if not replaced:
+            new_lines.append(rendered)
+        atomic_write_text(target, "\n".join(new_lines) + "\n")
+    os.environ[k] = str(value)
+    return str(value)
+
+
+def _is_windows_gui_antigravity(path):
+    """Return True if `path` points to the Electron GUI Antigravity.exe (not headless `agy` CLI)."""
+    if os.name != "nt" or not path:
+        return False
+    base = os.path.basename(str(path).strip()).lower()
+    return base == "antigravity.exe"
+
+
 def resolve_agy_bin(explicit=""):
-    """Locate the Antigravity CLI (`agy`) binary across macOS, Linux, and Windows."""
-    raw = (explicit or os.environ.get("AGY_BIN", "")).strip()
+    """Locate the headless Antigravity CLI (`agy`) binary across macOS, Linux, and Windows."""
+    raw = (explicit or "").strip()
+    if not raw and os.path.isfile(ENV_FILE):
+        try:
+            with open(ENV_FILE, "r", encoding="utf-8-sig") as fh:
+                for ln in fh:
+                    item = _parse_line(ln)
+                    if item and item[0] == "AGY_BIN" and str(item[1] or "").strip():
+                        raw = str(item[1]).strip()
+        except OSError:
+            pass
+    if not raw:
+        raw = os.environ.get("AGY_BIN", "").strip()
     env_path = build_subprocess_env().get("PATH", "")
 
     if raw:
@@ -552,20 +601,28 @@ def resolve_agy_bin(explicit=""):
         if found:
             return found
 
-    for name in ("agy", "antigravity"):
+    search_names = ("agy", "agy.exe", "agy.cmd") if os.name == "nt" else ("agy", "antigravity")
+    for name in search_names:
         found = shutil.which(name, path=env_path)
-        if found:
+        if found and not _is_windows_gui_antigravity(found):
             return found
 
     candidates = []
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
+        roaming_app = os.environ.get("APPDATA", "")
         user_home = os.path.expanduser("~")
         if local_app:
             candidates.extend([
                 os.path.join(local_app, "agy", "bin", "agy.exe"),
                 os.path.join(local_app, "agy", "bin", "agy.cmd"),
                 os.path.join(local_app, "Programs", "antigravity", "agy.exe"),
+                os.path.join(local_app, "Programs", "antigravity", "bin", "agy.cmd"),
+            ])
+        if roaming_app:
+            candidates.extend([
+                os.path.join(roaming_app, "Antigravity", "bin", "agy.exe"),
+                os.path.join(roaming_app, "Antigravity", "bin", "agy.cmd"),
             ])
         candidates.extend([
             os.path.join(user_home, ".local", "bin", "agy.exe"),
@@ -584,6 +641,28 @@ def resolve_agy_bin(explicit=""):
             return cand
 
     return raw or ("agy.exe" if os.name == "nt" else "agy")
+
+
+def check_agy_cli_available(explicit=""):
+    """Check whether a runnable headless `agy` CLI exists. Returns `(ok, path, reason)`."""
+    resolved = resolve_agy_bin(explicit=explicit)
+    if _is_windows_gui_antigravity(resolved):
+        return (
+            False,
+            resolved,
+            "检测到的是桌面端 GUI（Antigravity.exe），并非命令行工具 agy CLI；请先安装 Antigravity CLI (agy) 并完成登录。",
+        )
+    if _is_executable_file(resolved):
+        return (True, resolved, "已检测到本地 agy CLI")
+    env_path = build_subprocess_env().get("PATH", "")
+    found = shutil.which(resolved, path=env_path)
+    if found and _is_executable_file(found) and not _is_windows_gui_antigravity(found):
+        return (True, found, "已检测到本地 agy CLI")
+    return (
+        False,
+        resolved,
+        "本机未找到 agy CLI 可执行文件（请先安装 Antigravity CLI 并在终端执行 agy 完成登录，或在配置中填写 AGY_BIN 路径）。",
+    )
 
 
 def resolve_python_bin(project_dir=_SCRIPT_DIR):

@@ -348,12 +348,31 @@ CONFIG_SCHEMA = [
         "desc": "不同场景动态切换思考深度，并控制潜水主动冒泡与连续接话节奏",
         "fields": [
             {
+                "key": "BOT_TALKATIVENESS",
+                "label": "AI 发言欲望（0~100 统一总调节）",
+                "type": "number",
+                "default": "50",
+                "min": 0,
+                "max": 100,
+                "unit": "%",
+                "restart": "none",
+                "desc": "一键联动调整「网关唤醒间隔 + 冒泡次数配额 + 续聊余温时长 + 模型主观接话意愿」，修改后实时热生效（无需重启，也可私聊发 /发言欲望 75 秒调）：0 = 高冷闭嘴（仅点名才回）｜25 = 安静慢热｜50 = 自然均衡（默认）｜75 = 活泼爱接话｜95 = 超活跃水群王。",
+            },
+            {
                 "key": "GUARD_AMBIENT_LISTEN",
                 "label": "全群被动监听（主动接梗/水群派发）",
                 "type": "boolean",
                 "default": "1",
                 "restart": "ws-guard",
                 "desc": "开启(1)时未点名群消息会按节流派发给模型决定是否接梗；关闭(0)时仅响应 @、回复、点名词、软暗示词与复读（仍记录用户记忆），改动仅需无感重启 ws-guard。",
+            },
+            {
+                "key": "ADMIN_GROUP_ALWAYS_REPLY",
+                "label": "群聊中主人（AI 管理员）发言必回",
+                "type": "boolean",
+                "default": "0",
+                "restart": "none",
+                "desc": "仅针对你本人（ADMIN_QQ_IDS，不是 QQ 群管理员）：开启(1)后，你在群聊中每次发言（即使未 @、未叫名字或只发短句/图片）都会直接优先派发，且强制模型必须给出回应、严禁输出 NO_REPLY 无视。修改后实时热生效，无需重启。",
             },
             {
                 "key": "GUARD_AMBIENT_GAP_SECS",

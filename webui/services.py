@@ -183,6 +183,26 @@ def _parse_go_duration(raw):
     return total
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+
+
+def _is_loopback_url(url):
+    try:
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").strip().lower()
+        return host in _LOOPBACK_HOSTS
+    except Exception:
+        return False
+
+
+def _urlopen_smart(req_or_url, timeout=2.5):
+    """Bypass system HTTP proxies for loopback URLs so Clash/v2rayN never hijacks localhost traffic."""
+    url = req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
+    if _is_loopback_url(url):
+        return _NO_PROXY_OPENER.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
 def _http_json(url, method="GET", headers=None, payload=None, timeout=2.5):
     hdrs = {"Accept": "application/json"}
     if headers:
@@ -193,7 +213,7 @@ def _http_json(url, method="GET", headers=None, payload=None, timeout=2.5):
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_smart(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return True, (json.loads(raw) if raw.strip() else {}), resp.status
     except urllib.error.HTTPError as e:
@@ -689,7 +709,7 @@ def update_group_whitelist_action(enabled, group_ids, restart_ws_guard=False):
 def _probe_http_reachable(url, timeout=1.2):
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_smart(req, timeout=timeout) as resp:
             return 200 <= resp.status < 500
     except urllib.error.HTTPError as e:
         return 200 <= e.code < 500
@@ -2452,6 +2472,24 @@ def send_billing_report_now(kind="daily"):
     if not res.get("ok"):
         errs = "; ".join(res.get("errors") or [])
         raise ServiceError(f"发送账单日报失败：{errs or res.get('error') or 'NapCat 离线或未配置 ADMIN_QQ_IDS'}")
+    return res
+
+
+def switch_billing_backend(body):
+    import billing
+    if not isinstance(body, dict):
+        raise ServiceError("请求体必须为 JSON 对象")
+    target = str(body.get("backend") or "").strip().lower()
+    restart = bool(body.get("restart", True))
+    reason = str(body.get("reason") or "WebUI 一键切换模型来源").strip()
+    res = billing.switch_llm_backend(
+        target,
+        reason=reason,
+        napcat_call=None,
+        trigger_restart=restart,
+    )
+    if not res.get("ok"):
+        raise ServiceError(str(res.get("error") or "切换模型来源失败"))
     return res
 
 

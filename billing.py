@@ -99,13 +99,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "pricing": copy.deepcopy(DEFAULT_PRICING),
 }
 
-VALID_ACTIONS = ("warn", "downgrade", "pause_group", "pause_all")
+VALID_ACTIONS = ("warn", "downgrade", "pause_group", "pause_all", "switch_agy")
 
 ACTION_LABELS = {
     "warn": "仅提醒管理员",
     "downgrade": "自动降级省钱模型",
     "pause_group": "暂停群聊（私聊保留）",
     "pause_all": "暂停全部非管理员会话",
+    "switch_agy": "自动切换 Antigravity CLI (agy)",
 }
 
 _CFG_LOCK = threading.Lock()
@@ -813,6 +814,7 @@ def get_billing_summary(
             "last_daily_report_date": state.get("last_daily_report_date", ""),
             "last_daily_report_ts": state.get("last_daily_report_ts", 0),
         },
+        "backend": get_backend_info(),
         "config": cfg,
     }
 
@@ -820,6 +822,168 @@ def get_billing_summary(
 # ---------------------------------------------------------------------------
 # Fast Budget Guard (called on hot path by ws-guard and gemini_acp_backend)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# LLM Backend Status & Auto-Failover to Antigravity CLI (`agy`)
+# ---------------------------------------------------------------------------
+
+def _current_backend_mode() -> tuple[str, str]:
+    """Return `(effective_mode, raw_env_setting)` where effective_mode is 'gemini_api' or 'agy'."""
+    raw = ""
+    try:
+        if os.path.isfile(bot_env.ENV_FILE):
+            with open(bot_env.ENV_FILE, "r", encoding="utf-8-sig") as fh:
+                for ln in fh:
+                    item = bot_env._parse_line(ln)
+                    if item and item[0] == "LLM_BACKEND":
+                        raw = str(item[1] or "").strip().lower()
+    except OSError:
+        pass
+    if not raw:
+        raw = str(os.environ.get("LLM_BACKEND") or "auto").strip().lower()
+    try:
+        import gemini_api_client as _gac
+        eff = _gac.get_backend_mode()
+    except Exception:
+        eff = "agy" if raw in ("agy", "antigravity", "acp") else "gemini_api"
+    return eff, raw or "auto"
+
+
+def get_backend_info() -> Dict[str, Any]:
+    """Return live model backend status and local `agy` CLI availability."""
+    eff, raw = _current_backend_mode()
+    agy_ok, agy_path, agy_reason = bot_env.check_agy_cli_available()
+    state = _load_state()
+    last_sw = state.get("last_backend_switch") if isinstance(state.get("last_backend_switch"), dict) else {}
+    return {
+        "backend": eff,
+        "raw_setting": raw,
+        "is_using_agy": eff == "agy",
+        "backend_label": "Antigravity CLI (agy)" if eff == "agy" else "Gemini API (Vertex / AI Studio)",
+        "agy_available": agy_ok,
+        "agy_path": agy_path,
+        "agy_reason": agy_reason,
+        "last_switch_at": int(last_sw.get("ts") or 0),
+        "last_switch_from": str(last_sw.get("from") or ""),
+        "last_switch_to": str(last_sw.get("to") or ""),
+        "last_switch_reason": str(last_sw.get("reason") or ""),
+    }
+
+
+def _trigger_bot_restart_async() -> None:
+    """Restart cc-connect + ws-guard cleanly via WebUI control API (fallback to bot_runner.py)."""
+    def _do():
+        try:
+            import urllib.request
+            port = str(os.environ.get("WEBUI_PORT") or "8765").strip() or "8765"
+            url = f"http://127.0.0.1:{port}/api/control/restart-bot"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                url,
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                method="POST",
+            )
+            with opener.open(req, timeout=25) as resp:
+                if resp.status == 200:
+                    return
+        except Exception:
+            pass
+        try:
+            import subprocess
+            py = bot_env.resolve_python_bin(_SCRIPT_DIR)
+            subprocess.Popen(
+                [py, os.path.join(_SCRIPT_DIR, "bot_runner.py"), "restart"],
+                cwd=_SCRIPT_DIR,
+                env=bot_env.build_subprocess_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **bot_env.hidden_popen_kwargs(detached=True),
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_do, daemon=True).start()
+
+
+def switch_llm_backend(
+    target: str,
+    *,
+    reason: str = "",
+    napcat_call: Optional[Callable[..., Any]] = None,
+    trigger_restart: bool = True,
+    allow_missing_agy: bool = False,
+) -> Dict[str, Any]:
+    """Switch `LLM_BACKEND` in `bot.env` between `'agy'` and `'gemini_api'`, optionally restarting the bot."""
+    norm = str(target or "").strip().lower()
+    if norm in ("agy", "antigravity", "acp", "cli"):
+        norm = "agy"
+    elif norm in ("gemini_api", "gemini", "api", "vertex"):
+        norm = "gemini_api"
+    else:
+        return {"ok": False, "switched": False, "error": f"不支持的后端类型：{target}"}
+
+    cur_eff, _ = _current_backend_mode()
+    agy_ok, agy_path, agy_reason = bot_env.check_agy_cli_available()
+    if norm == "agy" and not agy_ok and not allow_missing_agy:
+        return {
+            "ok": False,
+            "switched": False,
+            "backend": cur_eff,
+            "agy_available": False,
+            "agy_path": agy_path,
+            "error": agy_reason,
+        }
+
+    already = cur_eff == norm
+    bot_env.upsert_env_key("LLM_BACKEND", norm)
+
+    now = int(time.time())
+    with file_lock(BILLING_LOCK_PATH):
+        state = _load_state()
+        state["last_backend_switch"] = {
+            "ts": now,
+            "from": cur_eff,
+            "to": norm,
+            "reason": str(reason or "手动切换")[:200],
+        }
+        _save_state(state)
+
+    with _GUARD_LOCK:
+        _GUARD_CACHE["ts"] = 0.0
+
+    label = "Antigravity CLI (agy)" if norm == "agy" else "Gemini API (Vertex / AI Studio)"
+    if napcat_call is not None:
+        note = f"原因：{reason}\n" if reason else ""
+        msg = (
+            f"🔄 模型来源已切换为【{label}】（LLM_BACKEND={norm}）。\n"
+            f"{note}"
+            + ("机器人正在自动重启以生效，约 5 秒后恢复服务。" if trigger_restart else "重启机器人后生效。")
+        )
+        try:
+            send_admin_billing_dm(napcat_call, msg)
+        except Exception:
+            pass
+
+    if trigger_restart and not already:
+        _trigger_bot_restart_async()
+    elif trigger_restart and already:
+        # Still restart when explicitly requested via WebUI / manual switch to guarantee clean state
+        _trigger_bot_restart_async()
+
+    return {
+        "ok": True,
+        "switched": not already,
+        "already": already,
+        "backend": norm,
+        "backend_label": label,
+        "agy_available": agy_ok,
+        "agy_path": agy_path,
+        "restarting": bool(trigger_restart),
+        "reason": str(reason or ""),
+    }
+
 
 def _get_spend_usd_cached(db_path: Optional[str] = None) -> tuple[float, float, float]:
     now = time.time()
@@ -900,8 +1064,14 @@ def evaluate_budget_guard(
     over_daily = daily_cap > 0 and today_usd >= daily_cap
     over_monthly = monthly_cap > 0 and month_usd >= monthly_cap
     over_total = total_cap > 0 and total_usd >= total_cap
+    credit_cap = float(cfg.get("credit_total_usd") or 0.0)
+    over_credit = (
+        str(cfg.get("over_budget_action")) == "switch_agy"
+        and credit_cap > 0
+        and total_usd >= credit_cap
+    )
 
-    if not over_daily and not over_monthly and not over_total:
+    if not over_daily and not over_monthly and not over_total and not over_credit:
         return {
             "over_budget": False,
             "tier": 0,
@@ -924,14 +1094,22 @@ def evaluate_budget_guard(
         reasons.append(f"本月花费 {format_usd(month_usd)} 已达月上限 {format_usd(monthly_cap)} ({monthly_pct:.0f}%)")
     if over_total:
         reasons.append(f"累计花费 {format_usd(total_usd)} 已达总上限 {format_usd(total_cap)} ({total_pct:.0f}%)")
+    if over_credit and not over_total:
+        reasons.append(f"累计花费 {format_usd(total_usd)} 已用尽试用金上限 {format_usd(credit_cap)}")
     reason = "；".join(reasons)
 
     action = str(cfg["over_budget_action"])
     should_pause = False
     force_model = ""
+    cur_backend, _ = _current_backend_mode()
 
     if not is_admin:
-        if action == "pause_group" and is_group:
+        if action == "switch_agy":
+            # Once already switched to agy CLI, no longer spending Vertex API credits -> run normally.
+            # While still on gemini_api (e.g., agy CLI missing or restart pending), pause to prevent overspend.
+            if cur_backend != "agy":
+                should_pause = True
+        elif action == "pause_group" and is_group:
             should_pause = True
         elif action == "pause_all":
             should_pause = True
@@ -1042,8 +1220,12 @@ def format_qq_billing_report(
         ]
         lines.append(f"• {label}：" + "、".join(c_items))
 
+    backend_info = data.get("backend") or get_backend_info()
+    agy_tag = "已就绪" if backend_info.get("agy_available") else "未安装"
+    lines.append(f"• 当前模型来源：{backend_info.get('backend_label')}（本地 agy CLI：{agy_tag}）")
+
     if kind == "summary":
-        lines.append("💡 指令：/账单 查费用｜/总预算 280 设总上限$280（0=取消）｜/预算 /月预算｜WebUI「用量与计费」可细调")
+        lines.append("💡 指令：/账单｜/总预算 280｜/后端｜/切换agy｜/切换api｜WebUI「用量与计费」可细调")
     return "\n".join(lines)
 
 
@@ -1216,6 +1398,43 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
                 res = send_admin_billing_dm(napcat_call, "\n".join(alert_msgs))
                 if res.get("ok"):
                     actions_taken.append("budget_alert")
+
+        # 1b. Auto-switch to Antigravity CLI (`agy`) when $300 credit or budget cap is reached
+        if str(cfg.get("over_budget_action")) == "switch_agy":
+            cur_backend, _ = _current_backend_mode()
+            if cur_backend != "agy":
+                today_usd, month_usd, all_time_usd = _get_spend_usd_cached()
+                total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
+                credit_cap = float(cfg.get("credit_total_usd") or 0.0)
+                hit_reason = ""
+                if total_cap > 0 and total_usd >= total_cap:
+                    hit_reason = f"累计花费 {format_usd(total_usd)} 已达总预算上限 {format_usd(total_cap)}"
+                elif credit_cap > 0 and total_usd >= credit_cap:
+                    hit_reason = f"累计花费 {format_usd(total_usd)} 已用尽试用金上限 {format_usd(credit_cap)}"
+                elif daily_cap > 0 and today_usd >= daily_cap:
+                    hit_reason = f"今日花费 {format_usd(today_usd)} 已达日预算上限 {format_usd(daily_cap)}"
+                elif monthly_cap > 0 and month_usd >= monthly_cap:
+                    hit_reason = f"本月花费 {format_usd(month_usd)} 已达月预算上限 {format_usd(monthly_cap)}"
+                if hit_reason:
+                    sw_key = f"{today_key}:{total_cap:.2f}:{credit_cap:.2f}"
+                    if alerts_sent.get("auto_switch_agy") != sw_key:
+                        alerts_sent["auto_switch_agy"] = sw_key
+                        state_dirty = True
+                        sw_res = switch_llm_backend(
+                            "agy",
+                            reason=hit_reason,
+                            napcat_call=napcat_call,
+                            trigger_restart=True,
+                        )
+                        if sw_res.get("ok"):
+                            actions_taken.append("auto_switch_agy")
+                        else:
+                            send_admin_billing_dm(
+                                napcat_call,
+                                f"⚠️ {hit_reason}，尝试自动切换 Antigravity CLI (agy) 失败：{sw_res.get('error')}\n"
+                                "• 已自动暂停非管理员消息止损，安装并登录 agy CLI 后发 /切换agy 即可无缝续跑。",
+                            )
+                            actions_taken.append("auto_switch_agy_failed")
 
         # 2. Scheduled daily report
         if bool(cfg.get("daily_report_enabled")):

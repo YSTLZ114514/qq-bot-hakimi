@@ -923,6 +923,10 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 kind = str(body.get("kind") or "daily") if isinstance(body, dict) else "daily"
                 return self._send_ok(services.send_billing_report_now(kind=kind))
 
+            if method == "POST" and path == "/api/billing/switch-backend":
+                body = self._read_json_body()
+                return self._send_ok(services.switch_billing_backend(body))
+
             # --- Proactive Companion, Diary, Slang & Bilibili Hub ---
             if method == "GET" and path == "/api/companion":
                 return self._send_ok(services.get_companion_dashboard())

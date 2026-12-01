@@ -97,8 +97,9 @@ _FALLBACK_CONTROL_REPLY_RE = re.compile(
     re.IGNORECASE,
 )
 _FALLBACK_UPSTREAM_ERROR_RE = re.compile(
-    r"(?:这个我接不住|RESOURCE_EXHAUSTED|"
-    r"HTTP\s*(?:429|500|502|503|504)\b|"
+    r"(?:这个我接不住|\[Gemini\s+API\s*错误\]|RESOURCE_EXHAUSTED|"
+    r"Spend\s+cap\s+breached|PERMISSION_DENIED|DEADLINE_EXCEEDED|UNAUTHENTICATED|"
+    r"HTTP\s*(?:400|401|403|404|408|429|500|502|503|504)\b|"
     r"500\s+Internal\s+Server\s+Error|502\s+Bad\s+Gateway|"
     r"503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout|"
     r"Traceback\s*\(most\s+recent\s+call\s+last\))",

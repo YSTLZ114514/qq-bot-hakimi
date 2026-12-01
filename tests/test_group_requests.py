@@ -362,7 +362,7 @@ class TestRuntimeAndChatIntegration(unittest.TestCase):
 
         # Built-in plugins count (20) and qq_actions exposes group_join_approve + requests view
         plugins = bot_plugins.discover_plugins(force=True)
-        self.assertEqual(len(plugins), 20)
+        self.assertEqual(len(plugins), 21)
         qa = plugins["qq_actions"]
         self.assertIn("group_join_approve", qa.capabilities)
         self.assertIn("requests", qa.related_views)
@@ -507,10 +507,53 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
                 "napcat_get_bot_group_roles",
                 return_value={"666001": "admin"},
             ),
+            mock.patch.object(
+                webui_services,
+                "inspect_processes",
+                return_value={
+                    "start_loop_pid": None,
+                    "ws_guard_supervisor": None,
+                    "ws_guard_worker": None,
+                    "cc_connect": None,
+                    "acp_wrappers": [],
+                    "acp_total_rss_mb": 0.0,
+                },
+            ),
+            mock.patch.object(
+                webui_services,
+                "napcat_get_login_info",
+                return_value={"ok": False, "user_id": "", "nickname": "", "error": "mock-offline"},
+            ),
+            mock.patch.object(
+                webui_services,
+                "napcat_get_status",
+                return_value={"ok": False, "online": False, "good": False, "stat": {}, "error": "mock-offline"},
+            ),
+            mock.patch.object(
+                webui_services,
+                "get_napcat_docker_status",
+                return_value={"available": False, "running": False, "status": "unavailable", "started_at": "", "uptime_seconds": None},
+            ),
+            mock.patch.object(
+                webui_services,
+                "cc_get_status",
+                return_value=(False, "mock-offline"),
+            ),
+            mock.patch.object(
+                webui_services,
+                "list_sessions",
+                return_value={"total": 0, "live_count": 0, "active_count": 0, "sessions": [], "source": "mock"},
+            ),
+            mock.patch.object(
+                webui_services,
+                "_probe_http_reachable",
+                return_value=False,
+            ),
         ]
         for p in self._patches:
             p.start()
 
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
@@ -540,7 +583,7 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
             headers=headers,
             method=method,
         )
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with self._opener.open(req, timeout=5) as r:
             raw = r.read().decode("utf-8")
             return r.status, dict(r.headers.items()), raw
 
@@ -604,7 +647,7 @@ class TestWebUIGroupRequestsAndAuditFixes(unittest.TestCase):
         def reader():
             req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/group-requests/stream?since=0")
             try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with self._opener.open(req, timeout=5) as resp:
                     cur_event = ""
                     for raw_line in resp:
                         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")

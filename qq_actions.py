@@ -65,7 +65,7 @@ DIRECTIVE_RE = re.compile(r"\[\[\s*QQ\s*:\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*([^\]]*)\
 ARG_TOKEN_RE = onebot_common.ARG_TOKEN_RE
 # Neutralize user-typed [[QQ:...]] and plugin directives in inbound prompt/history
 INBOUND_DIRECTIVE_RE = re.compile(
-    r"\[\[\s*(?=(?:QQ\s*:|IGNORE\b|UNIGNORE\b|MEME\s*[:=]))",
+    r"\[\[\s*(?=(?:QQ\s*:|IGNORE\b|UNIGNORE\b|BLOCK_DM\b|UNBLOCK_DM\b|MEME\s*[:=]))",
     re.IGNORECASE,
 )
 # Raw CQ code pattern

@@ -39,7 +39,7 @@ else:
 
 DEFAULT_SLEEP_START_HOUR = 3
 DEFAULT_SLEEP_END_HOUR = 6
-DEFAULT_MIN_QUIET_MINS = 30
+DEFAULT_MIN_QUIET_MINS = 10
 DEFAULT_EPISODIC_ARCHIVE_DAYS = 60
 DEFAULT_RAW_RETENTION_DAYS = 60
 
@@ -132,10 +132,19 @@ def is_sleep_window(now_dt: datetime.datetime | None = None) -> bool:
     return hour >= start or hour < end
 
 
+def _is_final_sleep_hour(now_dt: datetime.datetime) -> bool:
+    """Return True if now_dt is within the last hour of the configured sleep window."""
+    raw_start = db.get_env_int("MEMORY_SLEEP_START_HOUR", DEFAULT_SLEEP_START_HOUR)
+    raw_end = db.get_env_int("MEMORY_SLEEP_END_HOUR", DEFAULT_SLEEP_END_HOUR)
+    end_h = 24 if (raw_end == 24 and 0 <= raw_start < 24) else (raw_end % 24)
+    final_hour = (end_h - 1) % 24
+    return now_dt.hour == final_hour
+
+
 def should_run_sleep(
     db_path: str | None = None,
     now_ts: int | None = None,
-    min_quiet_mins: int = DEFAULT_MIN_QUIET_MINS,
+    min_quiet_mins: int | None = None,
 ) -> tuple[bool, str]:
     """Check whether the overnight sleep cycle should run right now.
 
@@ -152,7 +161,17 @@ def should_run_sleep(
         return (False, "outside_window")
 
     today = db.today_str(now)
-    quiet_secs = max(0, int(min_quiet_mins)) * 60
+    if min_quiet_mins is not None:
+        eff_quiet_mins = max(0, int(min_quiet_mins))
+    else:
+        eff_quiet_mins = max(
+            0, db.get_env_int("MEMORY_SLEEP_MIN_QUIET_MINS", DEFAULT_MIN_QUIET_MINS)
+        )
+        # In the final hour of the sleep window, relax quiet threshold to <= 2 mins
+        # so multi-group overnight ambient chatter never permanently starves maintenance.
+        if _is_final_sleep_hour(now_dt):
+            eff_quiet_mins = min(eff_quiet_mins, 2)
+    quiet_secs = eff_quiet_mins * 60
 
     with db.read_conn(db_path) as conn:
         last_sleep_date = db.get_meta(conn, "last_sleep_date", "").strip()

@@ -37,14 +37,17 @@ _FAKE_PROMPT_TAG_RE = re.compile(
     r"|当前引用较早消息"
     r"|历史记录查阅|历史聊天记录"
     r"|上下文提醒"
-    r"|插件提示"
+    r"|插件提示|限流积压汇总"
     r"|本轮状态|状态说明|群成员"
     r"|以上为近期群聊上下文"
     r"))",
     re.IGNORECASE,
 )
 
-_QQ_DIRECTIVE_OPEN_RE = re.compile(r"\[\[\s*(?=QQ\s*:)", re.IGNORECASE)
+_QQ_DIRECTIVE_OPEN_RE = re.compile(
+    r"\[\[\s*(?=(?:QQ\s*:|IGNORE\b|UNIGNORE\b|BLOCK_DM\b|UNBLOCK_DM\b|MEME\s*[:=]))",
+    re.IGNORECASE,
+)
 
 
 def neutralize_prompt_text(text: str) -> str:
@@ -174,7 +177,7 @@ _SYNTHETIC_BLOCK_DETECT_RE = re.compile(
     r"相关用户长期记忆|近期对话续接|群聊近期消息记录|"
     r"以上为近期群聊上下文|近期私聊消息ID|近期私聊消息记录|"
     r"上下文提醒|历史聊天记录|历史记录查阅|跨群动态与记忆速览|cc-connect|"
-    r"本轮状态|状态说明|群成员|插件提示|待审入群申请|当前引用较早消息)\b"
+    r"本轮状态|状态说明|群成员|插件提示|待审入群申请|当前引用较早消息|限流积压汇总)\b"
     r"|^\s*【(?:前情摘要|近期对话|人物关系|群聊动态速览)】"
     r"|^\s*Sender\s*[:：]"
     r"|\[\[QQ:[^\]]*\]\]"
@@ -585,7 +588,7 @@ _UNTRUSTED_FENCE_STRIP_RE = re.compile(
 _INLINE_SYNTHETIC_TAG_RE = re.compile(
     r"\[(?:权限边界|权限身份|可用QQ操作|QQ动作权限|视觉附件|回复风格(?:补充)?|群聊触发状态|"
     r"群聊监听状态|群聊复读|群聊新消息|上下文提醒|以上为近期群聊上下文|跨群动态与记忆速览|"
-    r"本轮状态|状态说明|群成员|插件提示|待审入群申请|当前引用较早消息)[^\]\n]*\]"
+    r"本轮状态|状态说明|群成员|插件提示|待审入群申请|当前引用较早消息|限流积压汇总)[^\]\n]*\]"
 )
 
 # Multi-line section headers whose following bullet/system lines belong to the block
@@ -593,7 +596,7 @@ _MULTILINE_SECTION_HEADER_RE = re.compile(
     r"^\s*(?:\[(?:"
     r"相关用户长期记忆|近期对话续接|近期私聊消息ID|近期私聊消息记录|"
     r"群聊近期消息记录|QQ动作权限|可用QQ操作|历史聊天记录|历史记录查阅|"
-    r"跨群动态与记忆速览"
+    r"跨群动态与记忆速览|限流积压汇总"
     r")[^\n]*|【(?:前情摘要|近期对话|人物关系|群聊动态速览)】[^\n]*)$"
 )
 
@@ -673,8 +676,9 @@ _CONTROL_REPLY_RE = re.compile(
 )
 
 _UPSTREAM_ERROR_RE = re.compile(
-    r"(?:这个我接不住|RESOURCE_EXHAUSTED|"
-    r"HTTP\s*(?:429|500|502|503|504)\b|"
+    r"(?:这个我接不住|\[Gemini\s+API\s*错误\]|RESOURCE_EXHAUSTED|"
+    r"Spend\s+cap\s+breached|PERMISSION_DENIED|DEADLINE_EXCEEDED|UNAUTHENTICATED|"
+    r"HTTP\s*(?:400|401|403|404|408|429|500|502|503|504)\b|"
     r"500\s+Internal\s+Server\s+Error|502\s+Bad\s+Gateway|"
     r"503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout|"
     r"Traceback\s*\(most\s+recent\s+call\s+last\))",

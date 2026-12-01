@@ -881,7 +881,8 @@ def generate_json(
     *,
     model: str | None = None,
     effort: str | None = None,
-    max_output_tokens: int = 2048,
+    max_output_tokens: int = 1536,
+    temperature: float | None = 0.3,
     timeout: float = 90.0,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Call Gemini API expecting a JSON object response. Returns `(parsed_dict, meta)`."""
@@ -899,23 +900,29 @@ def generate_json(
         except ValueError:
             schema_obj = None
 
+    use_model = (model or _reload_bot_env_value("MEMORY_MODEL", DEFAULT_FALLBACK_MODEL)).strip()
+    is_lite = "lite" in use_model.lower()
+
     full_prompt = str(prompt or "")
-    if schema_str and "JSON" not in full_prompt[-200:].upper():
+    # Flash-Lite models can enter constrained-decoding repetition loops under large nested
+    # responseSchema; pass the schema in prompt + responseMimeType="application/json" instead.
+    if schema_str and (is_lite or "JSON" not in full_prompt[-200:].upper()):
         full_prompt = (
             f"{full_prompt}\n\n"
             "请严格只输出符合以下 JSON Schema 的单个 JSON 对象，不要包含 Markdown 代码块或任何额外解释：\n"
             f"{schema_str}"
         )
 
-    use_model = (model or _reload_bot_env_value("MEMORY_MODEL", DEFAULT_FALLBACK_MODEL)).strip()
+    eff_thought = "minimal" if is_lite else (effort or "low")
     res = generate_content(
         [{"role": "user", "parts": [{"text": full_prompt}]}],
         model=use_model,
         fallback_model="",
-        thought_level=effort or "low",
+        thought_level=eff_thought,
         enable_web_search=False,
         response_mime_type="application/json",
-        response_json_schema=schema_obj,
+        response_json_schema=None if is_lite else schema_obj,
+        temperature=temperature,
         max_output_tokens=max_output_tokens,
         timeout=timeout,
     )
@@ -939,7 +946,8 @@ def generate_json(
             except ValueError:
                 pass
     res["ok"] = False
-    res["error"] = f"JSON parse failed: {cleaned[:200]}"
+    fin = str(res.get("finish_reason") or "unknown")
+    res["error"] = f"JSON parse failed (finish_reason={fin}): {cleaned[:200]}"
     return None, res
 
 

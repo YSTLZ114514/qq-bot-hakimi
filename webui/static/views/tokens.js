@@ -813,6 +813,47 @@ export async function mount(container, ctx) {
       const isAgy = Boolean(bk.is_using_agy);
       const agyReady = Boolean(bk.agy_available);
       const autoSwitchOn = cfg.over_budget_action === 'switch_agy';
+      const agyQ = billing.agy_quota || {};
+      const q5h = agyQ.window_5h || {};
+      const q7d = agyQ.window_7d || {};
+      const qTod = agyQ.today || {};
+      const fmtAgyModels = (arr) => {
+        if (!Array.isArray(arr) || !arr.length) return '暂无调用记录';
+        return arr.slice(0, 3).map((x) => `${escapeHtml(x.model)} ${Number(x.calls || 0)}次`).join(' · ');
+      };
+
+      const agyQuotaCardHtml = isAgy ? `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Antigravity CLI (agy) 订阅额度追踪 · 5h 滚动窗口 & 周用量</h3>
+            <span class="badge badge-sm badge-primary">订阅制 · $0 API 消耗</span>
+          </div>
+          <div class="card-body stack-sm">
+            <div class="kpi-strip">
+              <div class="kpi">
+                <span class="kpi-label">近 5 小时窗口（5h 限额参考）</span>
+                <span class="kpi-value">${Number(q5h.calls || 0).toLocaleString()} <span class="kpi-unit">次调用</span></span>
+                <span class="kpi-sub">总计 ${escapeHtml(formatTokens(q5h.total_tokens || 0))} tok · ${escapeHtml(q5h.next_release_label || '当前 5h 窗口空闲')}</span>
+                <span class="kpi-sub text-xs">${fmtAgyModels(q5h.by_model)}</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-label">近 7 天周用量（周额度参考）</span>
+                <span class="kpi-value">${Number(q7d.calls || 0).toLocaleString()} <span class="kpi-unit">次调用</span></span>
+                <span class="kpi-sub">总计 ${escapeHtml(formatTokens(q7d.total_tokens || 0))} tok · 日均 ${Number(q7d.avg_daily_calls || 0)} 次 / ${escapeHtml(formatTokens(q7d.avg_daily_tokens || 0))}</span>
+                <span class="kpi-sub text-xs">${fmtAgyModels(q7d.by_model)}</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-label">今日 agy 订阅消耗</span>
+                <span class="kpi-value">${escapeHtml(formatTokens(qTod.total_tokens || 0))} <span class="kpi-unit">tok</span></span>
+                <span class="kpi-sub">今日 ${Number(qTod.calls || 0).toLocaleString()} 次调用 · 不扣减 Vertex $300 赠金</span>
+              </div>
+            </div>
+            <div class="text-xs text-muted">
+              ${escapeHtml(agyQ.note || '基于本机 agy 实际调用统计（Antigravity 官方 CLI 暂未开放查询云端 5h / 周剩余百分比接口）')}
+            </div>
+          </div>
+        </div>
+      ` : '';
 
       return `
         <section class="stack">
@@ -844,20 +885,29 @@ export async function mount(container, ctx) {
             </div>
           </div>
 
-          <div class="kpi-strip">
+          ${agyQuotaCardHtml}
+
+          ${isAgy ? `
+            <div class="row-between" style="padding:2px 4px;">
+              <span class="text-xs text-muted">Vertex AI / Gemini API 计费卡片已置灰暂停（当前走 agy 订阅，$0 API 消耗；下方数据仅为历史记录与切回 API 时的备用规则）</span>
+              <span class="badge badge-sm">API 计费已暂停</span>
+            </div>
+          ` : ''}
+
+          <div class="kpi-strip" style="${isAgy ? 'opacity:0.52;filter:grayscale(0.65);' : ''}">
             <div class="kpi">
-              <span class="kpi-label">API 费用 · ${escapeHtml(dashboard.range_label || '')}</span>
+              <span class="kpi-label">API 费用 · ${escapeHtml(dashboard.range_label || '')}${isAgy ? '（已暂停）' : ''}</span>
               <span class="kpi-value" title="约 ${escapeHtml(fmtCny(rngB.cny))}">${escapeHtml(fmtUsd(rngB.usd))}</span>
               <span class="kpi-sub">约 ${escapeHtml(fmtCny(rngB.cny))} · 今日 ${escapeHtml(fmtUsd(todB.usd))} · 本月 ${escapeHtml(fmtUsd(monB.usd))}</span>
             </div>
             <div class="kpi clickable" id="bill-kpi-credit" title="点击调整试用金与预算">
-              <span class="kpi-label"><span>试用金余额</span>${createIcon('arrowUpRight', 14)}</span>
+              <span class="kpi-label"><span>试用金余额${isAgy ? '（冻结）' : ''}</span>${createIcon('arrowUpRight', 14)}</span>
               <span class="kpi-value">${escapeHtml(fmtUsd(cr.remaining_usd))}</span>
               <div class="progress-bar" style="height:5px;margin:4px 0;"><div class="progress-fill" style="width:${Math.min(100, Math.max(1, Number(cr.used_pct || 0))).toFixed(1)}%;"></div></div>
               <span class="kpi-sub">约 ${escapeHtml(fmtCny(cr.remaining_cny))} / ${escapeHtml(fmtUsd(cr.total_usd))}${cr.days_left != null ? ` · 剩 ${cr.days_left} 天到期` : ''}</span>
             </div>
             <div class="kpi clickable" id="bill-kpi-budget" title="点击设置总/日/月预算上限与超额动作">
-              <span class="kpi-label"><span>预算控制</span>${budBadge}</span>
+              <span class="kpi-label"><span>预算控制</span>${isAgy ? '<span class="badge badge-sm">agy 模式免限</span>' : budBadge}</span>
               <span class="kpi-value" style="font-size:20px;">${bud.daily_budget_usd > 0
                 ? `${escapeHtml(fmtUsd(todB.usd))} <span class="kpi-unit">/ ${escapeHtml(fmtUsd(bud.daily_budget_usd))}</span>`
                 : (bud.monthly_budget_usd > 0
@@ -865,13 +915,13 @@ export async function mount(container, ctx) {
                   : (bud.total_budget_usd > 0
                     ? `${escapeHtml(fmtUsd(cr.total_spent_usd))} <span class="kpi-unit">/ ${escapeHtml(fmtUsd(bud.total_budget_usd))}</span>`
                     : '未限额'))}</span>
-              <span class="kpi-sub">${bud.daily_budget_usd > 0
+              <span class="kpi-sub">${isAgy ? '当前运行于 agy CLI 订阅模式，不会触发 API 超额拦截' : (bud.daily_budget_usd > 0
                 ? `今日已用 ${Number(bud.daily_used_pct || 0).toFixed(1)}% · 策略：${escapeHtml(bud.over_budget_action_label || '')}`
                 : (bud.monthly_budget_usd > 0
                   ? `本月已用 ${Number(bud.monthly_used_pct || 0).toFixed(1)}% · 策略：${escapeHtml(bud.over_budget_action_label || '')}`
                   : (bud.total_budget_usd > 0
                     ? `总预算已用 ${Number(bud.total_used_pct || 0).toFixed(1)}% · 策略：${escapeHtml(bud.over_budget_action_label || '')}`
-                    : `私聊发 /总预算 280 或点此设置上限`))}</span>
+                    : `私聊发 /总预算 280 或点此设置上限`)))}</span>
             </div>
             <div class="kpi clickable" id="bill-kpi-report" title="点击修改每日私聊推送时间">
               <span class="kpi-label">每日账单日报</span>
@@ -885,8 +935,8 @@ export async function mount(container, ctx) {
           ${models.length ? `
             <div class="card table-wrap">
               <div class="card-header">
-                <h3 class="card-title">按模型费用明细 · ${escapeHtml(dashboard.range_label || '')}</h3>
-                <span class="text-xs text-muted">思考 Token 按输出单价计费 · 可点击右上角「计费与预算设置」自定义单价</span>
+                <h3 class="card-title">按模型用量与费用明细 · ${escapeHtml(dashboard.range_label || '')}</h3>
+                <span class="text-xs text-muted">agy 订阅调用不扣 API 费用 · API 思考 Token 按输出单价计费</span>
               </div>
               <table class="data-table">
                 <thead>
@@ -902,15 +952,16 @@ export async function mount(container, ctx) {
                 <tbody>
                   ${models.map((m) => {
                     const p = m.pricing || {};
+                    const isSub = m.backend === 'agy' || String(m.model || '').includes('(agy 订阅)');
                     const billOut = Number(m.output_tokens || 0) + Number(m.thought_tokens || 0);
                     return `
                       <tr>
                         <td class="mono font-semibold text-sm">${escapeHtml(m.model)}</td>
                         <td class="tabular text-muted" style="text-align:right;">${Number(m.calls || 0).toLocaleString()}</td>
                         <td class="mono text-xs text-secondary" style="text-align:right;">${escapeHtml(formatTokens(m.input_tokens))} / ${escapeHtml(formatTokens(m.cached_read_tokens))} / ${escapeHtml(formatTokens(billOut))}</td>
-                        <td class="mono text-xs text-muted" style="text-align:right;">$${Number(p.input ?? 0)} / $${Number(p.cached_input ?? 0)} / $${Number(p.output ?? 0)}</td>
-                        <td class="tabular font-semibold" style="text-align:right;">${escapeHtml(fmtUsd(m.usd))} <span class="text-xs text-muted">(${escapeHtml(fmtCny(m.cny))})</span></td>
-                        <td class="tabular text-muted" style="text-align:right;">${Number(m.share_pct || 0).toFixed(1)}%</td>
+                        <td class="mono text-xs text-muted" style="text-align:right;">${isSub ? '订阅包含' : `$${Number(p.input ?? 0)} / $${Number(p.cached_input ?? 0)} / $${Number(p.output ?? 0)}`}</td>
+                        <td class="tabular font-semibold" style="text-align:right;">${isSub ? '<span class="badge badge-sm badge-primary">agy $0</span>' : `${escapeHtml(fmtUsd(m.usd))} <span class="text-xs text-muted">(${escapeHtml(fmtCny(m.cny))})</span>`}</td>
+                        <td class="tabular text-muted" style="text-align:right;">${isSub ? '—' : `${Number(m.share_pct || 0).toFixed(1)}%`}</td>
                       </tr>
                     `;
                   }).join('')}

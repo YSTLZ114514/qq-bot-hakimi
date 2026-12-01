@@ -667,6 +667,9 @@ class TestBillingAgyFailover(_PluginTestBase):
             summary = billing.get_billing_summary(range_key="all", db_path=tmp_db)
             self.assertAlmostEqual(summary["all_time"]["usd"], 0.75, places=4)
             self.assertTrue(any("(agy 订阅)" in m["model"] and m["usd"] == 0.0 for m in summary["by_model"]))
+            self.assertEqual(summary["agy_quota"]["window_5h"]["calls"], 1)
+            self.assertEqual(summary["agy_quota"]["window_7d"]["total_tokens"], 1_000_000)
+            self.assertTrue(summary["agy_quota"]["window_5h"]["next_release_secs"] > 0)
 
             verdict_api = billing.evaluate_budget_guard(is_admin=False, is_group=True, db_path=tmp_db)
             self.assertTrue(verdict_api["over_budget"])

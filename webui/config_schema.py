@@ -32,6 +32,7 @@ class SensitiveMemoryError(StoreError):
 
 
 _THOUGHT_OPTIONS = ["minimal", "low", "medium", "high", "xhigh"]
+_AGY_THOUGHT_OPTIONS = ["low", "medium", "high", "xhigh"]
 _MEMORY_MODEL_OPTIONS = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
@@ -50,6 +51,13 @@ _GEMINI_MODEL_OPTIONS = [
     "gemini-4-argon",
     "gemini-2.5-flash",
     "gemini-2.5-pro",
+]
+_AGY_MODEL_OPTIONS = [
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
 ]
 
 # ---------------------------------------------------------------------------
@@ -112,6 +120,30 @@ CONFIG_SCHEMA = [
                 "default": "",
                 "restart": "full",
                 "desc": "在 Google AI Studio 获取的 API 密钥（AIzaSy...）。保存并重启机器人后生效。",
+            },
+            {
+                "key": "AGY_MODEL",
+                "label": "群聊 / 默认对话模型（agy 订阅模式）",
+                "type": "text",
+                "default": "gemini-4-hydrogen",
+                "restart": "full",
+                "desc": "LLM_BACKEND=agy 时群聊与普通私聊使用的 Antigravity CLI 模型（3.8-flash / 3.5-flash-lite 已从 agy 下架，推荐 gemini-4-hydrogen 或 gemini-4-neon）。",
+            },
+            {
+                "key": "AGY_ADMIN_DM_MODEL",
+                "label": "管理员私聊专属模型（agy 订阅模式）",
+                "type": "text",
+                "default": "gemini-4-neon",
+                "restart": "full",
+                "desc": "LLM_BACKEND=agy 时管理员私聊优先使用的模型（留空则复用 AGY_MODEL，推荐 gemini-4-neon 或 gemini-4-carbon）。",
+            },
+            {
+                "key": "AGY_MEMORY_MODEL",
+                "label": "后台记忆与 B 站模型（agy 订阅模式）",
+                "type": "text",
+                "default": "gemini-4-hydrogen",
+                "restart": "full",
+                "desc": "LLM_BACKEND=agy 时后台记忆提炼、夜间整理、B 站巡逻与日记使用的轻量模型（推荐 gemini-4-hydrogen）。",
             },
             {
                 "key": "GEMINI_MODEL",

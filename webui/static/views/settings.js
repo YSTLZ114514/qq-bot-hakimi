@@ -144,7 +144,24 @@ const THOUGHT_KEYS = new Set([
   'MEMORY_EFFORT',
 ]);
 
+const AGY_MODEL_PICKER_KEYS = new Set([
+  'AGY_MODEL',
+  'AGY_ADMIN_DM_MODEL',
+  'AGY_MEMORY_MODEL',
+]);
+
+const API_ONLY_REASONING_KEYS = new Set([
+  'GEMINI_MODEL',
+  'GEMINI_ADMIN_DM_MODEL',
+  'GEMINI_FALLBACK_MODEL',
+  'MEMORY_MODEL',
+  'GEMINI_WEB_SEARCH',
+]);
+
 const MODEL_PICKER_KEYS = new Set([
+  'AGY_MODEL',
+  'AGY_ADMIN_DM_MODEL',
+  'AGY_MEMORY_MODEL',
   'GEMINI_MODEL',
   'GEMINI_ADMIN_DM_MODEL',
   'GEMINI_FALLBACK_MODEL',
@@ -185,6 +202,9 @@ const ENV_TAB_MAP = {
   GUARD_IMAGE_AMBIENT_MAX: 'listening',
   LURK_IMAGE_MAX_DIM: 'listening',
   // Reasoning, models & API backend
+  AGY_MODEL: 'reasoning',
+  AGY_ADMIN_DM_MODEL: 'reasoning',
+  AGY_MEMORY_MODEL: 'reasoning',
   GEMINI_MODEL: 'reasoning',
   GEMINI_ADMIN_DM_MODEL: 'reasoning',
   GEMINI_FALLBACK_MODEL: 'reasoning',
@@ -702,9 +722,14 @@ export async function mount(container, ctx) {
         </label>
       `;
     } else if (THOUGHT_KEYS.has(field.key)) {
-      const opts = Array.isArray(wbData?.thought_options) && wbData.thought_options.length
-        ? wbData.thought_options
-        : (field.options || ['minimal', 'low', 'medium', 'high', 'xhigh']);
+      const agyMode = isAgyBackendActive();
+      const opts = agyMode
+        ? (Array.isArray(wbData?.agy_thought_options) && wbData.agy_thought_options.length
+          ? wbData.agy_thought_options
+          : ['low', 'medium', 'high', 'xhigh'])
+        : (Array.isArray(wbData?.thought_options) && wbData.thought_options.length
+          ? wbData.thought_options
+          : (field.options || ['minimal', 'low', 'medium', 'high', 'xhigh']));
       const cur = String(val || 'medium');
       controlHtml = `
         <div class="segment-group" data-seg-fid="${escapeHtml(fid)}">
@@ -716,9 +741,13 @@ export async function mount(container, ctx) {
         </div>
       `;
     } else if (MODEL_PICKER_KEYS.has(field.key)) {
-      const presets = Array.isArray(wbData?.memory_model_options) && wbData.memory_model_options.length
-        ? wbData.memory_model_options
-        : ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-2.5-pro'];
+      const presets = AGY_MODEL_PICKER_KEYS.has(field.key)
+        ? (Array.isArray(wbData?.agy_model_options) && wbData.agy_model_options.length
+          ? wbData.agy_model_options
+          : ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-sonnet-5-5', 'claude-opus-5-5'])
+        : (Array.isArray(wbData?.gemini_model_options) && wbData.gemini_model_options.length
+          ? wbData.gemini_model_options
+          : ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-2.5-flash', 'gemini-2.5-pro']);
       const cur = String(val || '');
       controlHtml = `
         <div class="stack-sm" style="width:100%;">
@@ -1008,15 +1037,22 @@ export async function mount(container, ctx) {
     `;
   }
 
-  function renderAdvancedAccordion(advFields, subtitle = '底层/高风险参数，改错可能影响连接、限流或稳定性，不熟悉建议保持默认') {
+  function isAgyBackendActive() {
+    const raw = String(draftEnv.LLM_BACKEND ?? wbData?.env?.LLM_BACKEND ?? '').trim().toLowerCase();
+    if (raw === 'agy' || raw === 'antigravity' || raw === 'acp' || raw === 'cli') return true;
+    if (raw === 'gemini_api' || raw === 'gemini' || raw === 'api' || raw === 'vertex') return false;
+    return Boolean(wbData?.backend?.is_using_agy);
+  }
+
+  function renderAdvancedAccordion(advFields, subtitle = '底层/高风险参数，改错可能影响连接、限流或稳定性，不熟悉建议保持默认', title = '高级选项', muted = false) {
     if (!advFields || !advFields.length) return '';
     const dirtyCount = advFields.filter((f) => !valuesEqual(getVal(f, true), getVal(f, false), f.type)).length;
     return `
-      <details class="card accordion-card"${dirtyCount > 0 ? ' open' : ''}>
+      <details class="card accordion-card"${dirtyCount > 0 ? ' open' : ''} style="${muted ? 'opacity:0.65;' : ''}">
         <summary>
           <div>
             <div class="font-semibold">
-              高级选项
+              ${escapeHtml(title)}
               <span class="text-muted" style="font-weight:500;">${advFields.length}</span>
               ${dirtyCount > 0 ? `<span class="badge badge-sm badge-amber" style="margin-left:6px;">已改 ${dirtyCount} 项</span>` : ''}
             </div>
@@ -1060,11 +1096,50 @@ export async function mount(container, ctx) {
         </div>
       `;
     } else if (activeTab === 'reasoning') {
-      const commonFields = allFields.filter((f) => f.tab === 'reasoning' && !f.advanced);
+      const agyMode = isAgyBackendActive();
+      const allCommon = allFields.filter((f) => f.tab === 'reasoning' && !f.advanced);
       const advFields = allFields.filter((f) => f.tab === 'reasoning' && f.advanced);
+      const primaryFields = agyMode
+        ? allCommon.filter((f) => !API_ONLY_REASONING_KEYS.has(f.key))
+        : allCommon.filter((f) => !AGY_MODEL_PICKER_KEYS.has(f.key));
+      const inactiveBackendFields = agyMode
+        ? allCommon.filter((f) => API_ONLY_REASONING_KEYS.has(f.key))
+        : allCommon.filter((f) => AGY_MODEL_PICKER_KEYS.has(f.key));
+      const backendBanner = agyMode
+        ? `
+          <div class="alert-banner">
+            <div class="row-sm">
+              <span class="badge badge-sm badge-primary">agy 订阅模式</span>
+              <span>当前走本地 Antigravity CLI（<code>agy</code>），下方仅展示 agy 实际可用的模型与思考深度；已下架的 <code>3.8-flash</code> / <code>3.5-flash-lite</code> 等 API 专属参数已自动折叠置灰。</span>
+            </div>
+          </div>
+        `
+        : `
+          <div class="alert-banner">
+            <div class="row-sm">
+              <span class="badge badge-sm badge-success">Gemini API 模式</span>
+              <span>当前直连 Vertex AI / Google AI Studio API；如需切换本地 <code>agy</code> CLI，可在「用量与计费」一键切换或展开下方高级选项修改 <code>LLM_BACKEND</code>。</span>
+            </div>
+          </div>
+        `;
       html = `
         <div class="stack-lg">
-          ${renderFieldsCard('模型选择与思考深度', '分别配置群聊模型、主人私聊专属模型、记忆模型与各场景思考强度', commonFields)}
+          ${backendBanner}
+          ${renderFieldsCard(
+            agyMode ? '模型选择与思考深度（agy 订阅模式）' : '模型选择与思考深度（Gemini API 模式）',
+            agyMode
+              ? '配置群聊模型、管理员私聊模型、后台记忆/B站模型与思考强度（全部对应 agy 实际可用模型）'
+              : '分别配置群聊模型、主人私聊专属模型、备用兜底模型、记忆模型与各场景思考强度',
+            primaryFields,
+          )}
+          ${renderAdvancedAccordion(
+            inactiveBackendFields,
+            agyMode
+              ? '当前为 agy 模式，以下 Gemini API 模型与联网开关不生效（仅切回 gemini_api 时启用）'
+              : '当前为 Gemini API 模式，以下 agy CLI 模型仅在切到 agy 模式时生效',
+            agyMode ? 'Gemini API 专用模型配置（当前未生效）' : 'Antigravity CLI (agy) 备用模型配置',
+            true,
+          )}
           ${renderAdvancedAccordion(advFields, '后端渠道、Vertex 项目与凭证、API Key、Base URL、超时、代理与安全拦截（改错可能导致无法连上模型）')}
         </div>
       `;
@@ -1286,6 +1361,11 @@ export async function mount(container, ctx) {
             body.querySelectorAll(`[data-model-pick-fid="${CSS.escape(fid)}"]`).forEach((b) => {
               b.classList.toggle('active', b.dataset.modelPick === el.value);
             });
+          }
+          if (field.key === 'LLM_BACKEND' && activeTab === 'reasoning') {
+            updateTabDirtyDots();
+            renderBody();
+            return;
           }
         }
         const row = body.querySelector(`[data-row-fid="${CSS.escape(fid)}"]`);

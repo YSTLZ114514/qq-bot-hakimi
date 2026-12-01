@@ -2117,11 +2117,51 @@ def main():
                     hist.append(now)
                     ambient_reply_times[group_id] = hist
 
+    def set_session_model(session_id, target_model, timeout=5.0):
+        """Switch the active model of an ACP session (used in `agy` CLI mode for AGY_MODEL / AGY_ADMIN_DM_MODEL)."""
+        if not target_model or not session_id:
+            return None
+        with state_lock:
+            if session_models.get(session_id) == target_model:
+                return None
+            internal_seq[0] += 1
+            req_id = f"__agy_wrapper_model_{internal_seq[0]}"
+            ev = threading.Event()
+            holder = {"resp": None}
+            internal_waiters[req_id] = (ev, holder)
+        try:
+            send_to_child(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": target_model,
+                    },
+                }
+            )
+            if ev.wait(timeout=timeout) and isinstance(holder["resp"], dict):
+                if "result" in holder["resp"]:
+                    with state_lock:
+                        session_models[session_id] = target_model
+                    return holder["resp"].get("result")
+        finally:
+            with state_lock:
+                internal_waiters.pop(req_id, None)
+        return None
+
     def set_session_thought_level(session_id, target_level, timeout=4.0):
         if not target_level or not session_id:
             return None
+        eff_level = (
+            gemini_api_client.resolve_agy_cli_effort(target_level, default="low")
+            if not use_gemini_api
+            else target_level
+        )
         with state_lock:
-            if session_thought_levels.get(session_id) == target_level:
+            if session_thought_levels.get(session_id) == eff_level:
                 return None
             internal_seq[0] += 1
             req_id = f"__agy_wrapper_thought_{internal_seq[0]}"
@@ -2137,14 +2177,14 @@ def main():
                     "params": {
                         "sessionId": session_id,
                         "configId": "thought_level",
-                        "value": target_level,
+                        "value": eff_level,
                     },
                 }
             )
             if ev.wait(timeout=timeout) and isinstance(holder["resp"], dict):
                 if "result" in holder["resp"]:
                     with state_lock:
-                        session_thought_levels[session_id] = target_level
+                        session_thought_levels[session_id] = eff_level
                     return holder["resp"].get("result")
         finally:
             with state_lock:
@@ -2152,7 +2192,23 @@ def main():
         return None
 
     def apply_default_thought_level(session_id, original_resp):
-        if not CHAT_THOUGHT_LEVEL or not session_id:
+        if not session_id:
+            return original_resp
+        # In `agy` CLI mode, honor AGY_MODEL / AGY_ADMIN_DM_MODEL from bot.env
+        if not use_gemini_api:
+            raw_agy_model = (
+                (os.environ.get("AGY_ADMIN_DM_MODEL") or os.environ.get("AGY_MODEL") or "").strip()
+                if PRIVILEGED_SESSION
+                else (os.environ.get("AGY_MODEL") or "").strip()
+            )
+            if raw_agy_model:
+                target_agy_model = gemini_api_client.resolve_agy_cli_model(raw_agy_model)
+                m_res = set_session_model(session_id, target_agy_model, timeout=5.0)
+                if isinstance(m_res, dict) and "configOptions" in m_res:
+                    orig_res = original_resp.get("result")
+                    if isinstance(orig_res, dict):
+                        orig_res["configOptions"] = m_res["configOptions"]
+        if not CHAT_THOUGHT_LEVEL:
             return original_resp
         new_res = set_session_thought_level(session_id, CHAT_THOUGHT_LEVEL, timeout=5.0)
         if isinstance(new_res, dict) and "configOptions" in new_res:
@@ -3651,7 +3707,7 @@ def main():
                                     bootstrapped_sessions.add(sid)
                             if init_method == "session/new":
                                 user_memory.clear_session_state(sid)
-                        if sid and CHAT_THOUGHT_LEVEL:
+                        if sid and (CHAT_THOUGHT_LEVEL or not use_gemini_api):
                             def _finish_init(session_id=sid, resp_obj=obj):
                                 updated = apply_default_thought_level(
                                     session_id, resp_obj

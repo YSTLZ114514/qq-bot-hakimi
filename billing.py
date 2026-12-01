@@ -553,6 +553,126 @@ def _aggregate_cost_for_where(
     }
 
 
+def _format_duration_cn(secs: int) -> str:
+    s = max(0, int(secs or 0))
+    if s <= 0:
+        return "即将释放"
+    h = s // 3600
+    m = (s % 3600) // 60
+    if h > 0 and m > 0:
+        return f"{h} 小时 {m} 分后"
+    if h > 0:
+        return f"{h} 小时后"
+    return f"{max(1, m)} 分钟后"
+
+
+def _compute_agy_quota_stats(
+    conn: Optional[sqlite3.Connection],
+    now: float,
+    today_key: str,
+) -> Dict[str, Any]:
+    """Compute exact local Antigravity CLI (`agy`) 5-hour rolling window and 7-day weekly usage."""
+    empty_win = {
+        "calls": 0,
+        "input_tokens": 0,
+        "cached_read_tokens": 0,
+        "output_tokens": 0,
+        "thought_tokens": 0,
+        "total_tokens": 0,
+        "by_model": [],
+    }
+    w5 = dict(empty_win, oldest_ts=0, next_release_secs=0, next_release_label="当前 5h 窗口空闲")
+    w7 = dict(empty_win, avg_daily_calls=0.0, avg_daily_tokens=0)
+    today_agy = {"calls": 0, "total_tokens": 0}
+
+    if conn is not None:
+        has_be = _has_backend_col(conn)
+        agy_where = "(backend IN ('agy', 'antigravity', 'acp', 'cli') OR LOWER(model) LIKE 'agy:%')" if has_be else "LOWER(model) LIKE 'agy:%'"
+
+        def _query_window(since_ts: float) -> tuple[Dict[str, Any], float]:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model,
+                    COUNT(*) AS calls,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(thought_tokens), 0) AS thought_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    MIN(ts) AS min_ts
+                FROM token_events
+                WHERE ts >= ? AND {agy_where}
+                GROUP BY model
+                ORDER BY total_tokens DESC, calls DESC
+                """,
+                (since_ts,),
+            ).fetchall()
+            acc = {
+                "calls": 0,
+                "input_tokens": 0,
+                "cached_read_tokens": 0,
+                "output_tokens": 0,
+                "thought_tokens": 0,
+                "total_tokens": 0,
+                "by_model": [],
+            }
+            oldest = 0.0
+            for r in rows:
+                c = int(r["calls"] or 0)
+                i = int(r["input_tokens"] or 0)
+                ca = int(r["cached_read_tokens"] or 0)
+                o = int(r["output_tokens"] or 0)
+                th = int(r["thought_tokens"] or 0)
+                t = int(r["total_tokens"] or 0)
+                mts = float(r["min_ts"] or 0.0)
+                if mts > 0 and (oldest <= 0 or mts < oldest):
+                    oldest = mts
+                acc["calls"] += c
+                acc["input_tokens"] += i
+                acc["cached_read_tokens"] += ca
+                acc["output_tokens"] += o
+                acc["thought_tokens"] += th
+                acc["total_tokens"] += t
+                acc["by_model"].append({
+                    "model": str(r["model"] or "unknown"),
+                    "calls": c,
+                    "total_tokens": t,
+                })
+            return acc, oldest
+
+        win5_data, oldest_5h = _query_window(now - 5 * 3600.0)
+        w5.update(win5_data)
+        if oldest_5h > 0 and w5["calls"] > 0:
+            rel = max(0, int(round((oldest_5h + 5 * 3600.0) - now)))
+            w5["oldest_ts"] = int(oldest_5h)
+            w5["next_release_secs"] = rel
+            w5["next_release_label"] = f"最早记录将于 {_format_duration_cn(rel)}滚出 5h 窗口"
+
+        win7_data, oldest_7d = _query_window(now - 7 * 86400.0)
+        w7.update(win7_data)
+        if w7["calls"] > 0:
+            span_days = max(1.0, min(7.0, (now - (oldest_7d or now)) / 86400.0))
+            w7["avg_daily_calls"] = round(w7["calls"] / span_days, 1)
+            w7["avg_daily_tokens"] = int(round(w7["total_tokens"] / span_days))
+
+        trow = conn.execute(
+            f"SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS total_tokens FROM token_events WHERE day_key = ? AND {agy_where}",
+            (today_key,),
+        ).fetchone()
+        if trow:
+            today_agy["calls"] = int(trow["calls"] or 0)
+            today_agy["total_tokens"] = int(trow["total_tokens"] or 0)
+
+    return {
+        "window_5h": w5,
+        "window_7d": w7,
+        "today": today_agy,
+        "official_quota_api_available": False,
+        "note": "基于本机 agy 实际调用统计（Antigravity 官方 CLI 暂未开放查询云端 5h / 周剩余百分比接口）",
+    }
+
+
 def _enrich_currency(bucket: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     usd = float(bucket.get("usd") or 0.0)
     out = dict(bucket)
@@ -839,8 +959,12 @@ def get_billing_summary(
                 it["usd"] = round(it["usd"], 6)
                 it["cny"] = round(it["usd"] * float(cfg["usd_to_cny"]), 4)
                 by_day.append(it)
+
+            agy_quota = _compute_agy_quota_stats(conn, now, today_key)
         finally:
             conn.close()
+    else:
+        agy_quota = _compute_agy_quota_stats(None, now, today_key)
 
     # Credit remaining calculations
     credit_total = float(cfg["credit_total_usd"])
@@ -938,6 +1062,7 @@ def get_billing_summary(
             "last_daily_report_ts": state.get("last_daily_report_ts", 0),
         },
         "backend": get_backend_info(),
+        "agy_quota": agy_quota,
         "config": cfg,
     }
 

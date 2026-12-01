@@ -40,8 +40,11 @@ from .config_schema import (  # noqa: E402,F401
     NotFoundError,
     SensitiveMemoryError,
     StoreError,
+    _AGY_MODEL_OPTIONS,
+    _AGY_THOUGHT_OPTIONS,
     _BUILTIN_PRESET_IDS,
     _ENV_DEFAULTS,
+    _GEMINI_MODEL_OPTIONS,
     _MEMORY_MODEL_OPTIONS,
     _SCHEMA_BY_KEY,
     _THOUGHT_OPTIONS,
@@ -1432,6 +1435,28 @@ def get_workbench_state():
     if cur_model and cur_model not in model_opts:
         model_opts.append(cur_model)
 
+    agy_opts = list(_AGY_MODEL_OPTIONS)
+    for k in ("AGY_MODEL", "AGY_ADMIN_DM_MODEL", "AGY_MEMORY_MODEL"):
+        v = (env.get(k) or "").strip()
+        if v and v not in agy_opts:
+            agy_opts.append(v)
+
+    gemini_opts = list(_GEMINI_MODEL_OPTIONS)
+    for k in ("GEMINI_MODEL", "GEMINI_ADMIN_DM_MODEL", "GEMINI_FALLBACK_MODEL"):
+        v = (env.get(k) or "").strip()
+        if v and v not in gemini_opts:
+            gemini_opts.append(v)
+
+    try:
+        import billing as _billing_mod
+        backend_info = _billing_mod.get_backend_info()
+    except Exception:
+        raw_bk = (env.get("LLM_BACKEND") or "auto").strip().lower()
+        backend_info = {
+            "backend": "agy" if raw_bk in ("agy", "antigravity", "acp", "cli") else "gemini_api",
+            "is_using_agy": raw_bk in ("agy", "antigravity", "acp", "cli"),
+        }
+
     return {
         "env": _strip_secret_env(env),
         "toml": wb_toml,
@@ -1439,7 +1464,11 @@ def get_workbench_state():
         "active_preset_id": active_preset_id,
         "consistency": check_config_consistency(),
         "thought_options": list(_THOUGHT_OPTIONS),
+        "agy_thought_options": list(_AGY_THOUGHT_OPTIONS),
         "memory_model_options": model_opts,
+        "gemini_model_options": gemini_opts,
+        "agy_model_options": agy_opts,
+        "backend": backend_info,
     }
 
 

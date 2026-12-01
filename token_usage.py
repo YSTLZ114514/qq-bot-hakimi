@@ -84,7 +84,8 @@ CREATE TABLE IF NOT EXISTS token_events (
     is_ambient INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
     response_len INTEGER NOT NULL DEFAULT 0,
-    external_key TEXT UNIQUE
+    external_key TEXT UNIQUE,
+    backend TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_te_ts ON token_events(ts);
@@ -347,6 +348,13 @@ def ensure_db(db_path: str | None = None) -> str:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_SCHEMA_SQL)
+            # Safe forward migration for existing DBs lacking the `backend` column
+            cols = {
+                str(r[1]).lower()
+                for r in conn.execute("PRAGMA table_info(token_events)").fetchall()
+            }
+            if "backend" not in cols:
+                conn.execute("ALTER TABLE token_events ADD COLUMN backend TEXT NOT NULL DEFAULT ''")
             conn.commit()
         finally:
             conn.close()
@@ -381,6 +389,7 @@ def record_usage(
     ts: float | None = None,
     external_key: str | None = None,
     precision: str | None = None,
+    backend: str = "",
     db_path: str | None = None,
 ) -> bool:
     """Persist one LLM call's token usage to SQLite. Never raises."""
@@ -446,6 +455,7 @@ def record_usage(
             _safe_int(duration_ms, 0),
             _safe_int(response_len, 0),
             external_key,
+            str(backend or "").strip().lower()[:32],
         )
 
         for attempt in range(3):
@@ -461,8 +471,8 @@ def record_usage(
                         model, thought_level, input_tokens, cached_read_tokens,
                         cached_write_tokens, output_tokens, thought_tokens, total_tokens,
                         context_used, context_size, is_silent, is_ambient, duration_ms,
-                        response_len, external_key
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        response_len, external_key, backend
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     row,
                 )

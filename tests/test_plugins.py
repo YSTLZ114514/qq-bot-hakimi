@@ -595,6 +595,118 @@ class TestBillingAgyFailover(_PluginTestBase):
             else:
                 os.environ["LLM_BACKEND"] = orig_val
 
+    def test_audit_fixes_agy_model_mapping_pricing_deadlock_and_guards(self):
+        import billing
+        import bot_env
+        import gemini_api_client
+        import token_usage
+        from unittest import mock
+
+        # 1. API-only Flash/Lite models map cleanly to valid agy CLI models & efforts
+        self.assertEqual(gemini_api_client.resolve_agy_cli_model("gemini-3.8-flash"), "gemini-4-hydrogen")
+        self.assertEqual(gemini_api_client.resolve_agy_cli_model("gemini-3.5-flash-lite"), "gemini-4-hydrogen")
+        self.assertEqual(gemini_api_client.resolve_agy_cli_model("gemini-4-neon"), "gemini-4-neon")
+        self.assertEqual(gemini_api_client.resolve_agy_cli_effort("minimal"), "low")
+        self.assertEqual(gemini_api_client.resolve_agy_cli_effort("medium"), "medium")
+
+        # 2. Gemini 4 pricing + 2027-01-01 3.8-flash transition + $0 for agy subscription backend
+        self.assertEqual(billing.resolve_model_pricing("gemini-4-carbon")["input"], 4.0)
+        self.assertEqual(billing.resolve_model_pricing("gemini-4-argon")["output"], 20.0)
+        self.assertEqual(billing.resolve_model_pricing("gemini-4-neon")["input"], 3.0)
+        self.assertEqual(billing.resolve_model_pricing("gemini-3.8-flash", day_key="2026-12-02")["input"], 0.75)
+        self.assertEqual(billing.resolve_model_pricing("gemini-3.8-flash", day_key="2027-01-01")["input"], 1.50)
+        self.assertEqual(
+            billing.calculate_cost_usd("gemini-4-neon", input_tokens=1_000_000, output_tokens=500_000, backend="agy"),
+            0.0,
+        )
+
+        # 3. token_usage backend column + billing exclusion for agy subscription rows
+        tmp_db = os.path.join(self._tmpdir, "tok_audit.db")
+        token_usage.ensure_db(tmp_db)
+        token_usage.record_usage(
+            usage={"inputTokens": 1_000_000, "outputTokens": 0},
+            session_key="qq:g:1001",
+            source="chat",
+            model="gemini-4-neon",
+            backend="agy",
+            db_path=tmp_db,
+        )
+        token_usage.record_usage(
+            usage={"inputTokens": 1_000_000, "outputTokens": 0},
+            session_key="qq:g:1001",
+            source="chat",
+            model="gemini-3.8-flash",
+            backend="gemini_api",
+            db_path=tmp_db,
+        )
+        # 4. evaluate_budget_guard: switch_agy + $300 credit cap (with daily/monthly/total=0) must NOT early-return!
+        tmp_cfg = os.path.join(self._tmpdir, "billing_cfg.json")
+        tmp_state = os.path.join(self._tmpdir, "billing_state.json")
+        tmp_lock = os.path.join(self._tmpdir, "billing.lock")
+        tmp_env = os.path.join(self._tmpdir, "bot_audit.env")
+        with open(tmp_env, "w", encoding="utf-8") as f:
+            f.write("LLM_BACKEND=gemini_api\nADMIN_QQ_IDS=10001\n")
+
+        with mock.patch.object(billing, "BILLING_CONFIG_PATH", tmp_cfg), \
+             mock.patch.object(billing, "BILLING_STATE_PATH", tmp_state), \
+             mock.patch.object(billing, "BILLING_LOCK_PATH", tmp_lock), \
+             mock.patch.object(bot_env, "ENV_FILE", tmp_env), \
+             mock.patch.object(billing, "_trigger_bot_restart_async", return_value=None), \
+             mock.patch.object(bot_env, "check_agy_cli_available", return_value=(True, "/fake/agy", "ok")):
+            billing.save_config({
+                "credit_total_usd": 1.0,
+                "credit_initial_spent_usd": 0.5,
+                "daily_budget_usd": 0.0,
+                "monthly_budget_usd": 0.0,
+                "total_budget_usd": 0.0,
+                "over_budget_action": "switch_agy",
+                "daily_report_enabled": False,
+            })
+            # agy row = $0, gemini-3.8-flash 1M input = $0.75 -> total $1.25 >= $1.00 credit cap!
+            billing._GUARD_CACHE["ts"] = 0.0
+            summary = billing.get_billing_summary(range_key="all", db_path=tmp_db)
+            self.assertAlmostEqual(summary["all_time"]["usd"], 0.75, places=4)
+            self.assertTrue(any("(agy 订阅)" in m["model"] and m["usd"] == 0.0 for m in summary["by_model"]))
+
+            verdict_api = billing.evaluate_budget_guard(is_admin=False, is_group=True, db_path=tmp_db)
+            self.assertTrue(verdict_api["over_budget"])
+            self.assertTrue(verdict_api["should_pause"])
+
+            # 5. Scheduled auto-switch must NOT deadlock on BILLING_LOCK_PATH!
+            billing._GUARD_CACHE["ts"] = 0.0
+            with mock.patch.object(billing, "_get_spend_usd_cached", return_value=(0.75, 0.75, 0.75)):
+                sent_msgs = []
+                def fake_napcat(ep, payload, timeout=6.0):
+                    sent_msgs.append((ep, payload))
+                    return True, {}, ""
+                with mock.patch.dict(os.environ, {"ADMIN_QQ_IDS": "10001"}):
+                    res = billing.check_and_run_scheduled_tasks(fake_napcat)
+            self.assertIn("auto_switch_agy", res["actions"])
+            self.assertEqual(billing._current_backend_mode()[0], "agy")
+            self.assertTrue(len(sent_msgs) >= 1)
+
+            # Once on agy, evaluate_budget_guard must NOT pause messages
+            verdict_agy = billing.evaluate_budget_guard(is_admin=False, is_group=True, db_path=tmp_db)
+            self.assertFalse(verdict_agy["should_pause"])
+
+        # 6. quiet_sleep_hours ignores non-message events & respects affect_dm=False in on_prompt_sections
+        import plugins.quiet_sleep_hours as qmod
+        qplug = qmod.QuietSleepHoursPlugin()
+        self.assertIsNone(
+            qplug.on_ws_inbound(
+                {"post_type": "notice", "notice_type": "group_increase"},
+                {"is_group": True, "is_dm": False, "is_admin": False, "user_id": "222"},
+                {"mode": "deep", "start_time": "00:00", "end_time": "23:59"},
+            )
+        )
+        self.assertEqual(
+            qplug.on_prompt_sections(
+                {"is_dm": True, "is_admin": False},
+                {"inject_sleepy_prompt": True, "affect_dm": False, "start_time": "00:00", "end_time": "23:59"},
+            ),
+            [],
+        )
+
 
 class TestTalkativenessKnob(_PluginTestBase):
     def test_talkativeness_scaling_and_ambient_gate(self):

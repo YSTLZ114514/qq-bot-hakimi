@@ -426,6 +426,11 @@ class QuietSleepHoursPlugin(BotPlugin):
         now_ts: Optional[float] = None,
         rand_fn: Optional[Callable[[], float]] = None,
     ) -> Optional[Dict[str, Any]]:
+        if not isinstance(event, dict):
+            return None
+        post_type = str(event.get("post_type") or "").strip().lower()
+        if post_type and post_type != "message":
+            return None
         uid = str(ctx.get("user_id") or event.get("user_id") or "").strip()
         is_admin = bool(ctx.get("is_admin"))
         is_dm = bool(ctx.get("is_dm"))
@@ -479,6 +484,8 @@ class QuietSleepHoursPlugin(BotPlugin):
         if not bool(settings.get("inject_sleepy_prompt", True)):
             return []
         if ctx.get("is_admin") and bool(settings.get("admin_exempt", True)):
+            return []
+        if ctx.get("is_dm") and not bool(settings.get("affect_dm", True)):
             return []
         status = get_sleep_status(settings)
         if not status["active"]:

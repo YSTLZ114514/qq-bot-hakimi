@@ -445,12 +445,11 @@ def _send_admin_dm(napcat_call: Callable[..., Any], text: str) -> bool:
 
 
 def _gen_deko_text(prompt: str, source: str = "companion") -> str:
-    res = gemini_api_client.generate_content(
-        [{"role": "user", "parts": [{"text": prompt}]}],
+    res = gemini_api_client.generate_text_auto(
+        prompt,
         model="gemini-3.5-flash-lite",
-        fallback_model="",
+        agy_model="gemini-4-hydrogen",
         thought_level="low",
-        enable_web_search=False,
         temperature=0.75,
         timeout=25.0,
     )
@@ -465,6 +464,7 @@ def _gen_deko_text(prompt: str, source: str = "companion") -> str:
                 model=str(res.get("model") or "gemini-3.5-flash-lite"),
                 duration_ms=int(res.get("duration_ms") or 0),
                 response_len=len(str(res.get("text") or "")),
+                backend=str(res.get("backend") or ""),
             )
     except Exception:
         pass

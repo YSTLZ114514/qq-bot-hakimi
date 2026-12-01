@@ -309,15 +309,19 @@ def _notify_admin_api_error_once(err_text, group_id=""):
                     auto_switched = True
                     def _do_auto_switch_agy():
                         try:
+                            def _napcat_3tuple(endpoint, payload, timeout=6.0):
+                                return onebot_common.napcat_api_post(
+                                    NAPCAT_HTTP_URL, NAPCAT_TOKEN, endpoint, payload, timeout=timeout
+                                )
                             res = _billing_mod.switch_llm_backend(
                                 "agy",
                                 reason="Google Cloud Vertex AI 触发 Spend cap breached (HTTP 403)",
-                                napcat_call=napcat_post,
+                                napcat_call=_napcat_3tuple,
                                 trigger_restart=True,
                             )
                             if not res.get("ok"):
                                 _billing_mod.send_admin_billing_dm(
-                                    napcat_post,
+                                    _napcat_3tuple,
                                     f"🚨 Vertex AI 触发 Spend cap breached (HTTP 403)，尝试自动切换 agy CLI 失败：{res.get('error')}\n"
                                     "• 请安装并登录 Antigravity CLI (agy) 后发 /切换agy，或在 GCP 控制台提高 Spend Cap。",
                                 )
@@ -3288,6 +3292,7 @@ def main():
                 is_ambient=bool(turn.get("buffer_ambient")),
                 duration_ms=dur_ms,
                 response_len=int(response_len or 0),
+                backend="gemini_api" if use_gemini_api else "agy",
             )
         except Exception as exc:
             sys.stderr.write(f"[agy-wrapper] token usage record error: {exc}\n")

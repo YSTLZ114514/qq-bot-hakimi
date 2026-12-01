@@ -479,6 +479,7 @@ def _record_bili_usage(res: Dict[str, Any], source: str = "bili_surf") -> None:
                 model=str(res.get("model") or "gemini-3.5-flash-lite"),
                 duration_ms=int(res.get("duration_ms") or 0),
                 response_len=len(str(res.get("text") or "")),
+                backend=str(res.get("backend") or ""),
             )
     except Exception:
         pass
@@ -517,12 +518,11 @@ def run_browse_session(max_picks: int = 3) -> Dict[str, Any]:
             "\n要求：score 为 10～20 的整数（16分以上说明特别有意思）；没有合胃口的就返回 {\"picks\":[]}。"
         )
 
-        res = gemini_api_client.generate_content(
-            [{"role": "user", "parts": [{"text": prompt}]}],
+        res = gemini_api_client.generate_text_auto(
+            prompt,
             model="gemini-3.5-flash-lite",
-            fallback_model="",
+            agy_model="gemini-4-hydrogen",
             thought_level="low",
-            enable_web_search=False,
             response_mime_type="application/json",
             temperature=0.6,
             timeout=25.0,
@@ -924,12 +924,11 @@ def sync_bili_inbox_replies(limit: int = 12, generate_drafts: bool = True) -> Di
                     f"{('你原本说的是：「' + x['my_original'] + '」') if x['my_original'] else ''}\n"
                     "请拟一条自然可爱的 B 站回复草稿（15~45字，带1个喵，绝对禁用中文句号「。」和emoji），只输出回复本身。"
                 )
-                r = gemini_api_client.generate_content(
-                    [{"role": "user", "parts": [{"text": p}]}],
+                r = gemini_api_client.generate_text_auto(
+                    p,
                     model="gemini-3.5-flash-lite",
-                    fallback_model="",
+                    agy_model="gemini-4-hydrogen",
                     thought_level="low",
-                    enable_web_search=False,
                     timeout=18.0,
                 )
                 if r.get("ok") and r.get("text"):
@@ -1143,12 +1142,11 @@ def comment_on_video(bvid: str, custom_text: str = "", manual: bool = False) -> 
             "请写一条自然真挚、像普通二次元观众一样的 B 站视频评论（15~50字，紧扣视频内容，可自然带1个喵，不要客套吹捧也不要像机器人）；"
             "严格要求：绝对禁用中文句号「。」、禁用emoji、禁用Markdown、不带引号；只输出评论正文。"
         )
-        res = gemini_api_client.generate_content(
-            [{"role": "user", "parts": [{"text": prompt}]}],
+        res = gemini_api_client.generate_text_auto(
+            prompt,
             model="gemini-3.5-flash-lite",
-            fallback_model="",
+            agy_model="gemini-4-hydrogen",
             thought_level="low",
-            enable_web_search=False,
             temperature=0.75,
             timeout=20.0,
         )
@@ -1206,12 +1204,11 @@ def reply_to_inbox_item(item_id: str, custom_text: str = "", manual: bool = Fals
             f"{('你原本说的是：「' + target['my_original'] + '」') if target.get('my_original') else ''}\n"
             "请写一条自然可爱的 B 站回复（15~45字，带1个喵，绝对禁用中文句号「。」和emoji），只输出回复本身。"
         )
-        r = gemini_api_client.generate_content(
-            [{"role": "user", "parts": [{"text": p}]}],
+        r = gemini_api_client.generate_text_auto(
+            p,
             model="gemini-3.5-flash-lite",
-            fallback_model="",
+            agy_model="gemini-4-hydrogen",
             thought_level="low",
-            enable_web_search=False,
             timeout=18.0,
         )
         if not r.get("ok") or not r.get("text"):

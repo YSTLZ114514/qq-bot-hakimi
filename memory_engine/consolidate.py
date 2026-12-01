@@ -424,6 +424,7 @@ def call_agy_json(
                     model=str(meta_api.get("model") or resolved_model),
                     thought_level=resolved_effort,
                     duration_ms=int(meta_api.get("duration_ms") or 0),
+                    backend="gemini_api",
                 )
             except Exception:
                 pass
@@ -476,6 +477,22 @@ def call_agy_json(
         ) as sf:
             sf.write(schema_str)
             schema_path = sf.name
+
+        # Map API-only model names (e.g. gemini-3.8-flash, gemini-3.5-flash-lite) & unsupported efforts
+        # onto valid Antigravity CLI (`agy`) options so `agy` mode never crashes with invalid model selection.
+        if _gemini_api_client is not None:
+            agy_model = _gemini_api_client.resolve_agy_cli_model(resolved_model)
+            agy_effort = _gemini_api_client.resolve_agy_cli_effort(resolved_effort)
+        else:
+            agy_model = resolved_model
+            agy_effort = "low" if resolved_effort == "minimal" else resolved_effort
+        if agy_model != resolved_model:
+            print(
+                f"[memory_engine.consolidate] mapped API-only MEMORY_MODEL {resolved_model!r} -> {agy_model!r} for agy CLI",
+                file=sys.stderr,
+            )
+        resolved_model = agy_model
+        resolved_effort = agy_effort
 
         cmd = [
             resolved_bin,
@@ -563,6 +580,7 @@ def call_agy_json(
                     model=resolved_model,
                     thought_level=resolved_effort,
                     duration_ms=u_dur_ms,
+                    backend="agy",
                 )
         except Exception:
             pass

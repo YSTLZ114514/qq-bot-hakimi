@@ -42,10 +42,29 @@ BILLING_CONFIG_PATH = os.path.join(_SCRIPT_DIR, "data", "billing_config.json")
 BILLING_STATE_PATH = os.path.join(_SCRIPT_DIR, "data", "billing_state.json")
 BILLING_LOCK_PATH = os.path.join(_SCRIPT_DIR, "data", "billing.lock")
 
-# Verified Vertex AI Global pricing (USD per 1M tokens) as of 2026:
-# - gemini-4-hydrogen: $1.50 input / $0.075 cached / $7.50 output (+ thinking)
-# - gemini-3.8-flash:  $0.75 input / $0.075 cached / $3.75 output (+ thinking, 2026 intro rate)
+# Verified Vertex AI Global pricing (USD per 1M tokens) as of 2026-12:
+# - gemini-4-carbon / argon: $4.00 input / $0.20 cached / $20.00 output (standard rate from 2026-12-01)
+# - gemini-4-neon:           $3.00 input / $0.15 cached / $15.00 output
+# - gemini-4-hydrogen:       $1.50 input / $0.075 cached / $7.50 output (+ thinking)
+# - gemini-3.8-flash:        $0.75 input / $0.075 cached / $3.75 output (2026 intro rate through 2026-12-31;
+#                            transitions to $1.50 / $7.50 standard rate starting 2027-01-01)
+# - gemini-3.5-flash-lite:   $0.30 input / $0.03 cached / $2.50 output
 DEFAULT_PRICING: Dict[str, Dict[str, float]] = {
+    "gemini-4-carbon": {
+        "input": 4.00,
+        "cached_input": 0.20,
+        "output": 20.00,
+    },
+    "gemini-4-argon": {
+        "input": 4.00,
+        "cached_input": 0.20,
+        "output": 20.00,
+    },
+    "gemini-4-neon": {
+        "input": 3.00,
+        "cached_input": 0.15,
+        "output": 15.00,
+    },
     "gemini-4-hydrogen": {
         "input": 1.50,
         "cached_input": 0.075,
@@ -76,6 +95,12 @@ DEFAULT_PRICING: Dict[str, Dict[str, float]] = {
         "cached_input": 0.075,
         "output": 7.50,
     },
+}
+
+_GEMINI_38_FLASH_2027_STANDARD = {
+    "input": 1.50,
+    "cached_input": 0.15,
+    "output": 7.50,
 }
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -279,27 +304,78 @@ def _save_state(state: Dict[str, Any]) -> None:
 # Pricing & Cost Calculation
 # ---------------------------------------------------------------------------
 
-def resolve_model_pricing(model: str, pricing_table: Optional[Dict[str, Dict[str, float]]] = None) -> Dict[str, float]:
+def _is_subscription_backend(model: str = "", backend: str = "") -> bool:
+    """Return True when a token event came from Antigravity CLI (`agy`) subscription (not Vertex API)."""
+    b = str(backend or "").strip().lower()
+    if b in ("agy", "antigravity", "acp", "cli"):
+        return True
+    m = str(model or "").strip().lower()
+    return m.startswith("agy:")
+
+
+def _has_backend_col(conn: sqlite3.Connection) -> bool:
+    try:
+        cols = {
+            str(r[1]).lower()
+            for r in conn.execute("PRAGMA table_info(token_events)").fetchall()
+        }
+        return "backend" in cols
+    except Exception:
+        return False
+
+
+def resolve_model_pricing(
+    model: str,
+    pricing_table: Optional[Dict[str, Dict[str, float]]] = None,
+    day_key: str = "",
+) -> Dict[str, float]:
     table = pricing_table or load_config().get("pricing") or DEFAULT_PRICING
     m = str(model or "").strip().lower()
     if m.startswith("models/"):
         m = m[7:]
+    if m.startswith("agy:"):
+        return {"input": 0.0, "cached_input": 0.0, "output": 0.0}
+
+    rates = None
     if m in table:
-        return table[m]
-    # Prefix / substring matching for versioned aliases (e.g. gemini-3.8-flash-001)
-    for k, v in table.items():
-        if k == "default":
-            continue
-        kl = k.lower()
-        if m and (m.startswith(kl) or kl in m):
-            return v
-    if "flash-lite" in m or "lite" in m:
-        return table.get("gemini-3.5-flash-lite") or table.get("gemini-2.5-flash") or table["default"]
-    if "flash" in m:
-        return table.get("gemini-3.8-flash") or table.get("gemini-2.5-flash") or table["default"]
-    if "hydrogen" in m or "gemini-4" in m:
-        return table.get("gemini-4-hydrogen") or table["default"]
-    return table.get("default") or DEFAULT_PRICING["default"]
+        rates = table[m]
+    else:
+        # Prefix / substring matching for versioned aliases (e.g. gemini-3.8-flash-001)
+        for k, v in table.items():
+            if k == "default":
+                continue
+            kl = k.lower()
+            if m and (m.startswith(kl) or kl in m):
+                rates = v
+                break
+    if rates is None:
+        if "flash-lite" in m or "lite" in m:
+            rates = table.get("gemini-3.5-flash-lite") or table.get("gemini-2.5-flash") or table["default"]
+        elif "flash" in m:
+            rates = table.get("gemini-3.8-flash") or table.get("gemini-2.5-flash") or table["default"]
+        elif "carbon" in m:
+            rates = table.get("gemini-4-carbon") or DEFAULT_PRICING["gemini-4-carbon"]
+        elif "argon" in m:
+            rates = table.get("gemini-4-argon") or DEFAULT_PRICING["gemini-4-argon"]
+        elif "neon" in m:
+            rates = table.get("gemini-4-neon") or DEFAULT_PRICING["gemini-4-neon"]
+        elif "hydrogen" in m or "gemini-4" in m:
+            rates = table.get("gemini-4-hydrogen") or table["default"]
+        else:
+            rates = table.get("default") or DEFAULT_PRICING["default"]
+
+    # Gemini 3.8 Flash Vertex AI introductory pricing ($0.75 / $3.75) ends 2026-12-31;
+    # starting 2027-01-01 apply standard pricing ($1.50 / $7.50) unless user customized the rate.
+    if (
+        "3.8-flash" in m
+        and day_key
+        and str(day_key)[:10] >= "2027-01-01"
+        and abs(float(rates.get("input", 0)) - 0.75) < 1e-6
+        and abs(float(rates.get("output", 0)) - 3.75) < 1e-6
+    ):
+        return dict(_GEMINI_38_FLASH_2027_STANDARD)
+
+    return rates
 
 
 def calculate_cost_usd(
@@ -311,14 +387,20 @@ def calculate_cost_usd(
     total_tokens: int = 0,
     precision: str = "exact",
     pricing_table: Optional[Dict[str, Dict[str, float]]] = None,
+    backend: str = "",
+    day_key: str = "",
 ) -> float:
     """Compute USD cost for a token event (or aggregated model totals).
 
+    Antigravity CLI (`backend='agy'`) uses the user's Google AI Pro/Ultra subscription
+    rather than Vertex AI per-token billing, so its API USD cost is $0.00.
     Vertex AI Gemini bills thinking/reasoning tokens at the output token rate.
     For imprecise log-backfill events lacking split breakdown, conservatively
     estimates 85% input / 15% output.
     """
-    rates = resolve_model_pricing(model, pricing_table)
+    if _is_subscription_backend(model, backend):
+        return 0.0
+    rates = resolve_model_pricing(model, pricing_table, day_key=day_key)
     inp = max(0, int(input_tokens or 0))
     cached = max(0, int(cached_read_tokens or 0))
     out = max(0, int(output_tokens or 0))
@@ -409,11 +491,16 @@ def _aggregate_cost_for_where(
     params: tuple,
     pricing: Dict[str, Dict[str, float]],
 ) -> Dict[str, Any]:
+    has_be = _has_backend_col(conn)
+    be_sel = "backend" if has_be else "'' AS backend"
+    be_grp = ", backend" if has_be else ""
     rows = conn.execute(
         f"""
         SELECT
+            day_key,
             model,
             precision,
+            {be_sel},
             COUNT(*) AS calls,
             COALESCE(SUM(input_tokens), 0) AS input_tokens,
             COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
@@ -422,7 +509,7 @@ def _aggregate_cost_for_where(
             COALESCE(SUM(total_tokens), 0) AS total_tokens
         FROM token_events
         WHERE {where_sql}
-        GROUP BY model, precision
+        GROUP BY day_key, model, precision{be_grp}
         """,
         params,
     ).fetchall()
@@ -445,6 +532,8 @@ def _aggregate_cost_for_where(
             total_tokens=t,
             precision=r["precision"] or "exact",
             pricing_table=pricing,
+            backend=r["backend"] or "",
+            day_key=r["day_key"] or "",
         )
         calls += c
         inp += i
@@ -558,12 +647,18 @@ def get_billing_summary(
             active_days = max(1.0, min(7.0, (now - min_ts) / 86400.0))
             avg_7d_usd = float(b7["usd"]) / active_days
 
+            has_be = _has_backend_col(conn)
+            be_sel = "backend" if has_be else "'' AS backend"
+            be_grp = ", backend" if has_be else ""
+
             # By model (in selected range)
             m_rows = conn.execute(
-                """
+                f"""
                 SELECT
+                    day_key,
                     COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model,
                     precision,
+                    {be_sel},
                     COUNT(*) AS calls,
                     COALESCE(SUM(input_tokens), 0) AS input_tokens,
                     COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
@@ -572,17 +667,22 @@ def get_billing_summary(
                     COALESCE(SUM(total_tokens), 0) AS total_tokens
                 FROM token_events
                 WHERE ts >= ?
-                GROUP BY model, precision
+                GROUP BY day_key, model, precision{be_grp}
                 """,
                 (start_ts,),
             ).fetchall()
             m_acc: Dict[str, Dict[str, Any]] = {}
             for r in m_rows:
-                mname = str(r["model"] or "unknown")
+                raw_mname = str(r["model"] or "unknown")
+                be = str(r["backend"] or "").strip().lower()
+                dk = str(r["day_key"] or "")
+                is_sub = _is_subscription_backend(raw_mname, be)
+                display_mname = f"{raw_mname} (agy 订阅)" if (is_sub and not raw_mname.endswith("(agy 订阅)")) else raw_mname
                 item = m_acc.setdefault(
-                    mname,
+                    display_mname,
                     {
-                        "model": mname,
+                        "model": display_mname,
+                        "backend": "agy" if is_sub else (be or "gemini_api"),
                         "calls": 0,
                         "input_tokens": 0,
                         "cached_read_tokens": 0,
@@ -590,7 +690,9 @@ def get_billing_summary(
                         "thought_tokens": 0,
                         "total_tokens": 0,
                         "usd": 0.0,
-                        "pricing": resolve_model_pricing(mname, pricing),
+                        "pricing": {"input": 0.0, "cached_input": 0.0, "output": 0.0}
+                        if is_sub
+                        else resolve_model_pricing(raw_mname, pricing, day_key=dk),
                     },
                 )
                 i = int(r["input_tokens"] or 0)
@@ -605,7 +707,7 @@ def get_billing_summary(
                 item["thought_tokens"] += th
                 item["total_tokens"] += t
                 item["usd"] += calculate_cost_usd(
-                    mname, i, ca, o, th, t, r["precision"] or "exact", pricing
+                    raw_mname, i, ca, o, th, t, r["precision"] or "exact", pricing, backend=be, day_key=dk
                 )
             total_range_usd = float(range_b["usd"])
             for item in m_acc.values():
@@ -617,13 +719,15 @@ def get_billing_summary(
 
             # By chat (in selected range)
             c_rows = conn.execute(
-                """
+                f"""
                 SELECT
+                    day_key,
                     session_key,
                     chat_type,
                     group_id,
                     model,
                     precision,
+                    {be_sel},
                     COUNT(*) AS calls,
                     COALESCE(SUM(input_tokens), 0) AS input_tokens,
                     COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
@@ -632,7 +736,7 @@ def get_billing_summary(
                     COALESCE(SUM(total_tokens), 0) AS total_tokens
                 FROM token_events
                 WHERE ts >= ?
-                GROUP BY session_key, chat_type, group_id, model, precision
+                GROUP BY day_key, session_key, chat_type, group_id, model, precision{be_grp}
                 """,
                 (start_ts,),
             ).fetchall()
@@ -662,7 +766,16 @@ def get_billing_summary(
                 item["calls"] += int(r["calls"] or 0)
                 item["total_tokens"] += t
                 item["usd"] += calculate_cost_usd(
-                    r["model"] or "", i, ca, o, th, t, r["precision"] or "exact", pricing
+                    r["model"] or "",
+                    i,
+                    ca,
+                    o,
+                    th,
+                    t,
+                    r["precision"] or "exact",
+                    pricing,
+                    backend=r["backend"] or "",
+                    day_key=r["day_key"] or "",
                 )
             for item in c_acc.values():
                 item["usd"] = round(item["usd"], 6)
@@ -674,11 +787,12 @@ def get_billing_summary(
             # By day (last 14 days)
             since_14d = (dt_now - datetime.timedelta(days=13)).strftime("%Y-%m-%d")
             d_rows = conn.execute(
-                """
+                f"""
                 SELECT
                     day_key,
                     model,
                     precision,
+                    {be_sel},
                     COUNT(*) AS calls,
                     COALESCE(SUM(input_tokens), 0) AS input_tokens,
                     COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
@@ -687,7 +801,7 @@ def get_billing_summary(
                     COALESCE(SUM(total_tokens), 0) AS total_tokens
                 FROM token_events
                 WHERE day_key >= ?
-                GROUP BY day_key, model, precision
+                GROUP BY day_key, model, precision{be_grp}
                 ORDER BY day_key ASC
                 """,
                 (since_14d,),
@@ -709,7 +823,16 @@ def get_billing_summary(
                 item["calls"] += int(r["calls"] or 0)
                 item["total_tokens"] += t
                 item["usd"] += calculate_cost_usd(
-                    r["model"] or "", i, ca, o, th, t, r["precision"] or "exact", pricing
+                    r["model"] or "",
+                    i,
+                    ca,
+                    o,
+                    th,
+                    t,
+                    r["precision"] or "exact",
+                    pricing,
+                    backend=r["backend"] or "",
+                    day_key=dk,
                 )
             for dk in sorted(d_acc.keys()):
                 it = d_acc[dk]
@@ -828,7 +951,11 @@ def get_billing_summary(
 # ---------------------------------------------------------------------------
 
 def _current_backend_mode() -> tuple[str, str]:
-    """Return `(effective_mode, raw_env_setting)` where effective_mode is 'gemini_api' or 'agy'."""
+    """Return `(effective_mode, raw_env_setting)` where effective_mode is 'gemini_api' or 'agy'.
+
+    Always prioritizes the latest `LLM_BACKEND` on disk (`bot.env`) so cross-process switches
+    (from WebUI or ws-guard) are reflected immediately instead of being masked by stale process env.
+    """
     raw = ""
     try:
         if os.path.isfile(bot_env.ENV_FILE):
@@ -841,11 +968,17 @@ def _current_backend_mode() -> tuple[str, str]:
         pass
     if not raw:
         raw = str(os.environ.get("LLM_BACKEND") or "auto").strip().lower()
+
+    if raw in ("agy", "antigravity", "acp", "cli"):
+        return "agy", raw
+    if raw in ("gemini_api", "gemini", "api", "vertex"):
+        return "gemini_api", raw
+
     try:
         import gemini_api_client as _gac
-        eff = _gac.get_backend_mode()
+        eff = "gemini_api" if _gac.has_any_credentials() else "agy"
     except Exception:
-        eff = "agy" if raw in ("agy", "antigravity", "acp") else "gemini_api"
+        eff = "gemini_api"
     return eff, raw or "auto"
 
 
@@ -1041,8 +1174,26 @@ def evaluate_budget_guard(
     daily_cap = float(cfg["daily_budget_usd"])
     monthly_cap = float(cfg["monthly_budget_usd"])
     total_cap = float(cfg.get("total_budget_usd") or 0.0)
+    credit_cap = float(cfg.get("credit_total_usd") or 0.0)
+    action = str(cfg["over_budget_action"])
+    cur_backend, _ = _current_backend_mode()
 
-    if daily_cap <= 0 and monthly_cap <= 0 and total_cap <= 0:
+    # Already running on Antigravity CLI subscription (`agy`): no Vertex API spend -> never block/downgrade.
+    if cur_backend == "agy":
+        return {
+            "over_budget": False,
+            "tier": 0,
+            "action": "none",
+            "should_pause": False,
+            "force_model": "",
+            "reason": "",
+            "today_usd": 0.0,
+            "month_usd": 0.0,
+            "total_usd": 0.0,
+        }
+
+    check_credit_cap = action == "switch_agy" and credit_cap > 0
+    if daily_cap <= 0 and monthly_cap <= 0 and total_cap <= 0 and not check_credit_cap:
         return {
             "over_budget": False,
             "tier": 0,
@@ -1064,12 +1215,7 @@ def evaluate_budget_guard(
     over_daily = daily_cap > 0 and today_usd >= daily_cap
     over_monthly = monthly_cap > 0 and month_usd >= monthly_cap
     over_total = total_cap > 0 and total_usd >= total_cap
-    credit_cap = float(cfg.get("credit_total_usd") or 0.0)
-    over_credit = (
-        str(cfg.get("over_budget_action")) == "switch_agy"
-        and credit_cap > 0
-        and total_usd >= credit_cap
-    )
+    over_credit = check_credit_cap and total_usd >= credit_cap
 
     if not over_daily and not over_monthly and not over_total and not over_credit:
         return {
@@ -1098,17 +1244,13 @@ def evaluate_budget_guard(
         reasons.append(f"累计花费 {format_usd(total_usd)} 已用尽试用金上限 {format_usd(credit_cap)}")
     reason = "；".join(reasons)
 
-    action = str(cfg["over_budget_action"])
     should_pause = False
     force_model = ""
-    cur_backend, _ = _current_backend_mode()
 
     if not is_admin:
         if action == "switch_agy":
-            # Once already switched to agy CLI, no longer spending Vertex API credits -> run normally.
             # While still on gemini_api (e.g., agy CLI missing or restart pending), pause to prevent overspend.
-            if cur_backend != "agy":
-                should_pause = True
+            should_pause = True
         elif action == "pause_group" and is_group:
             should_pause = True
         elif action == "pause_all":
@@ -1260,11 +1402,17 @@ def send_admin_billing_dm(
     errors: List[str] = []
     for uid in targets:
         try:
-            ok, _, err = napcat_call(
+            raw_res = napcat_call(
                 "/send_private_msg",
                 {"user_id": int(uid), "message": text},
                 timeout=6.0,
             )
+            if isinstance(raw_res, tuple) and len(raw_res) >= 3:
+                ok, err = bool(raw_res[0]), str(raw_res[2] or "")
+            elif isinstance(raw_res, tuple) and len(raw_res) == 2:
+                ok, err = bool(raw_res[0]), ""
+            else:
+                ok, err = bool(raw_res is not None), ""
             if ok:
                 sent += 1
             else:
@@ -1297,12 +1445,15 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
     month_key = dt_now.strftime("%Y-%m")
     actions_taken: List[str] = []
 
+    pending_switch_reason = ""
+    cur_backend, _ = _current_backend_mode()
+
     with file_lock(BILLING_LOCK_PATH):
         state = _load_state()
         alerts_sent = state.get("alerts_sent") if isinstance(state.get("alerts_sent"), dict) else {}
         state_dirty = False
 
-        # 1. Budget threshold alerts (80%, 100%, and Tier-2 e.g. 200%)
+        # 1. Budget threshold alerts (80%, 100%, and Tier-2 e.g. 200%) — only while spending API credits
         daily_cap = float(cfg["daily_budget_usd"])
         monthly_cap = float(cfg["monthly_budget_usd"])
         total_cap = float(cfg.get("total_budget_usd") or 0.0)
@@ -1310,7 +1461,7 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
         tier2_pct = int(cfg.get("tier2_budget_pct") or 0)
         tier2_model = str(cfg.get("tier2_downgrade_model") or "gemini-3.5-flash-lite")
 
-        if daily_cap > 0 or monthly_cap > 0 or total_cap > 0:
+        if cur_backend != "agy" and (daily_cap > 0 or monthly_cap > 0 or total_cap > 0):
             today_usd, month_usd, all_time_usd = _get_spend_usd_cached()
             total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
             alert_msgs: List[str] = []
@@ -1399,42 +1550,27 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
                 if res.get("ok"):
                     actions_taken.append("budget_alert")
 
-        # 1b. Auto-switch to Antigravity CLI (`agy`) when $300 credit or budget cap is reached
-        if str(cfg.get("over_budget_action")) == "switch_agy":
-            cur_backend, _ = _current_backend_mode()
-            if cur_backend != "agy":
-                today_usd, month_usd, all_time_usd = _get_spend_usd_cached()
-                total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
-                credit_cap = float(cfg.get("credit_total_usd") or 0.0)
-                hit_reason = ""
-                if total_cap > 0 and total_usd >= total_cap:
-                    hit_reason = f"累计花费 {format_usd(total_usd)} 已达总预算上限 {format_usd(total_cap)}"
-                elif credit_cap > 0 and total_usd >= credit_cap:
-                    hit_reason = f"累计花费 {format_usd(total_usd)} 已用尽试用金上限 {format_usd(credit_cap)}"
-                elif daily_cap > 0 and today_usd >= daily_cap:
-                    hit_reason = f"今日花费 {format_usd(today_usd)} 已达日预算上限 {format_usd(daily_cap)}"
-                elif monthly_cap > 0 and month_usd >= monthly_cap:
-                    hit_reason = f"本月花费 {format_usd(month_usd)} 已达月预算上限 {format_usd(monthly_cap)}"
-                if hit_reason:
-                    sw_key = f"{today_key}:{total_cap:.2f}:{credit_cap:.2f}"
-                    if alerts_sent.get("auto_switch_agy") != sw_key:
-                        alerts_sent["auto_switch_agy"] = sw_key
-                        state_dirty = True
-                        sw_res = switch_llm_backend(
-                            "agy",
-                            reason=hit_reason,
-                            napcat_call=napcat_call,
-                            trigger_restart=True,
-                        )
-                        if sw_res.get("ok"):
-                            actions_taken.append("auto_switch_agy")
-                        else:
-                            send_admin_billing_dm(
-                                napcat_call,
-                                f"⚠️ {hit_reason}，尝试自动切换 Antigravity CLI (agy) 失败：{sw_res.get('error')}\n"
-                                "• 已自动暂停非管理员消息止损，安装并登录 agy CLI 后发 /切换agy 即可无缝续跑。",
-                            )
-                            actions_taken.append("auto_switch_agy_failed")
+        # 1b. Decide whether to auto-switch to Antigravity CLI (`agy`) when $300 credit or budget cap is reached.
+        # IMPORTANT: execute switch_llm_backend() AFTER releasing BILLING_LOCK_PATH to avoid self-deadlock!
+        if str(cfg.get("over_budget_action")) == "switch_agy" and cur_backend != "agy":
+            today_usd, month_usd, all_time_usd = _get_spend_usd_cached()
+            total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
+            credit_cap = float(cfg.get("credit_total_usd") or 0.0)
+            hit_reason = ""
+            if total_cap > 0 and total_usd >= total_cap:
+                hit_reason = f"累计花费 {format_usd(total_usd)} 已达总预算上限 {format_usd(total_cap)}"
+            elif credit_cap > 0 and total_usd >= credit_cap:
+                hit_reason = f"累计花费 {format_usd(total_usd)} 已用尽试用金上限 {format_usd(credit_cap)}"
+            elif daily_cap > 0 and today_usd >= daily_cap:
+                hit_reason = f"今日花费 {format_usd(today_usd)} 已达日预算上限 {format_usd(daily_cap)}"
+            elif monthly_cap > 0 and month_usd >= monthly_cap:
+                hit_reason = f"本月花费 {format_usd(month_usd)} 已达月预算上限 {format_usd(monthly_cap)}"
+            if hit_reason:
+                sw_key = f"{today_key}:{total_cap:.2f}:{credit_cap:.2f}"
+                if alerts_sent.get("auto_switch_agy") != sw_key:
+                    alerts_sent["auto_switch_agy"] = sw_key
+                    state_dirty = True
+                    pending_switch_reason = hit_reason
 
         # 2. Scheduled daily report
         if bool(cfg.get("daily_report_enabled")):
@@ -1454,5 +1590,22 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
         if state_dirty:
             state["alerts_sent"] = alerts_sent
             _save_state(state)
+
+    if pending_switch_reason:
+        sw_res = switch_llm_backend(
+            "agy",
+            reason=pending_switch_reason,
+            napcat_call=napcat_call,
+            trigger_restart=True,
+        )
+        if sw_res.get("ok"):
+            actions_taken.append("auto_switch_agy")
+        else:
+            send_admin_billing_dm(
+                napcat_call,
+                f"⚠️ {pending_switch_reason}，尝试自动切换 Antigravity CLI (agy) 失败：{sw_res.get('error')}\n"
+                "• 已自动暂停非管理员消息止损，安装并登录 agy CLI 后发 /切换agy 即可无缝续跑。",
+            )
+            actions_taken.append("auto_switch_agy_failed")
 
     return {"actions": actions_taken}

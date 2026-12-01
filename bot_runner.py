@@ -1922,36 +1922,43 @@ def cmd_doctor(project_dir):
     # 3. LLM Backend (Gemini API or Antigravity CLI)
     llm_backend = (env_cfg.get("LLM_BACKEND") or "auto").strip().lower()
     gemini_key = (env_cfg.get("GEMINI_API_KEY") or "").strip()
-    use_gemini_api = llm_backend in ("gemini_api", "gemini", "api") or (
-        llm_backend == "auto" and bool(gemini_key) and not gemini_key.startswith("<")
+    v_cred = (env_cfg.get("VERTEX_CREDENTIALS_JSON") or "").strip()
+    v_cred_abs = (
+        os.path.join(p["root"], v_cred)
+        if v_cred and not os.path.isabs(v_cred)
+        else v_cred
     )
+    default_sa = os.path.join(p["root"], "data", "vertex-sa.json")
+    gcloud_dir = os.path.join(os.environ.get("APPDATA", ""), "gcloud")
+    adc_win = os.path.join(gcloud_dir, "application_default_credentials.json")
+    gcloud_cred = os.path.join(gcloud_dir, "credentials.db")
+    adc_posix = os.path.expanduser("~/.config/gcloud/application_default_credentials.json")
+    has_v_oauth = (
+        (bool(v_cred_abs) and os.path.isfile(v_cred_abs))
+        or os.path.isfile(default_sa)
+        or os.path.isfile(adc_win)
+        or os.path.isfile(gcloud_cred)
+        or os.path.isfile(adc_posix)
+    )
+    has_api_key = bool(gemini_key) and not gemini_key.startswith("<")
+    if llm_backend in ("agy", "antigravity", "acp", "cli"):
+        use_gemini_api = False
+    elif llm_backend in ("gemini_api", "gemini", "api", "vertex"):
+        use_gemini_api = True
+    else:
+        use_gemini_api = has_api_key or has_v_oauth
+
     if use_gemini_api:
         g_model = (env_cfg.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
         g_fb = (env_cfg.get("GEMINI_FALLBACK_MODEL") or "gemini-3.8-flash").strip()
         g_mode = (env_cfg.get("GEMINI_API_MODE") or "vertex").strip().lower()
-        v_cred = (env_cfg.get("VERTEX_CREDENTIALS_JSON") or "").strip()
-        v_cred_abs = (
-            os.path.join(p["root"], v_cred)
-            if v_cred and not os.path.isabs(v_cred)
-            else v_cred
-        )
-        default_sa = os.path.join(p["root"], "data", "vertex-sa.json")
-        gcloud_dir = os.path.join(os.environ.get("APPDATA", ""), "gcloud")
-        adc_win = os.path.join(gcloud_dir, "application_default_credentials.json")
-        gcloud_cred = os.path.join(gcloud_dir, "credentials.db")
-        has_v_oauth = (
-            (bool(v_cred_abs) and os.path.isfile(v_cred_abs))
-            or os.path.isfile(default_sa)
-            or os.path.isfile(adc_win)
-            or os.path.isfile(gcloud_cred)
-        )
         if g_mode == "vertex" and has_v_oauth:
             _line(
                 "OK",
                 "3. 模型后端 (Vertex AI · OAuth/服务账号)",
                 f"凭证已就绪 | 项目: {env_cfg.get('VERTEX_PROJECT_ID') or '自动'} | 主模型: {g_model} | 备用: {g_fb}",
             )
-        elif gemini_key and not gemini_key.startswith("<"):
+        elif has_api_key:
             _line(
                 "OK",
                 f"3. 模型后端 (Gemini API · {g_mode})",
@@ -1967,20 +1974,14 @@ def cmd_doctor(project_dir):
             next_steps.append("请双击「0-输入Gemini_API_Key.bat」拖入服务账号 JSON 密钥文件（或填入 API Key）。")
     else:
         explicit_agy = env_cfg.get("AGY_BIN", "").strip()
-        agy_bin = bot_env.resolve_agy_bin(explicit=explicit_agy)
-        agy_found = _is_executable(agy_bin)
-        if not agy_found:
-            which_agy = shutil.which(agy_bin, path=env.get("PATH", ""))
-            if which_agy and _is_executable(which_agy):
-                agy_bin = which_agy
-                agy_found = True
+        agy_found, agy_bin, agy_reason = bot_env.check_agy_cli_available(explicit=explicit_agy)
         if agy_found:
             ver_ok, ver_str = _probe_version([agy_bin, "--version"], env=env, timeout=5.0)
             ver_note = ver_str if ver_ok and ver_str else "已找到可执行文件"
             _line("OK", "3. Antigravity CLI (agy)", f"{agy_bin} ({ver_note})")
         else:
             core_ok = False
-            _line("FAIL", "3. Antigravity CLI (agy)", f"未找到可执行文件（当前解析：{agy_bin}）")
+            _line("FAIL", "3. Antigravity CLI (agy)", f"{agy_reason}（当前解析：{agy_bin}）")
             next_steps.append("请先安装 Antigravity CLI (agy) 并完成登录，或切换 LLM_BACKEND=gemini_api 并填写 GEMINI_API_KEY。")
 
     # 4. cc-connect binary

@@ -951,6 +951,213 @@ def generate_json(
     return None, res
 
 
+_AGY_SUPPORTED_PREFIXES = (
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-pro-orchestrator",
+    "claude-",
+)
+_AGY_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def resolve_agy_cli_model(model: str | None = None, default: str = "gemini-4-hydrogen") -> str:
+    """Map API-only Gemini model IDs (e.g. gemini-3.8-flash, gemini-3.5-flash-lite) to an `agy` CLI model.
+
+    Antigravity CLI (`agy`) removed Gemini 3.x / 2.5 Flash models and rejects them with exit code 1.
+    """
+    override = _reload_bot_env_value("AGY_MEMORY_MODEL", "").strip()
+    raw = str(model or "").strip()
+    low = raw.lower()
+    if low.startswith("models/"):
+        raw = raw[7:]
+        low = raw.lower()
+    if any(low.startswith(p) for p in _AGY_SUPPORTED_PREFIXES):
+        return raw
+    if override and any(override.lower().startswith(p) for p in _AGY_SUPPORTED_PREFIXES):
+        return override
+    return default
+
+
+def resolve_agy_cli_effort(effort: str | None = None, default: str = "low") -> str:
+    """Normalize thinking effort to a value accepted by `agy --effort` (low|medium|high|xhigh|max)."""
+    raw = str(effort or "").strip().lower()
+    if raw == "minimal":
+        return "low"
+    if raw in _AGY_VALID_EFFORTS:
+        return raw
+    return default
+
+
+def _parse_agy_stream_json_text(stdout: str) -> tuple[str, dict[str, Any], int]:
+    """Extract `(reply_text, usage_dict, duration_ms)` from `agy --output-format stream-json` output."""
+    text_parts: list[str] = []
+    final_text = ""
+    usage: dict[str, Any] = {}
+    dur_ms = 0
+    for ln in str(stdout or "").splitlines():
+        s = ln.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev = str(obj.get("event") or obj.get("type") or "").strip().lower()
+        if ev == "result" and isinstance(obj.get("result"), dict):
+            res = obj["result"]
+            if isinstance(res.get("usage"), dict):
+                usage = res["usage"]
+            if res.get("duration_seconds") is not None:
+                try:
+                    dur_ms = max(0, int(round(float(res["duration_seconds"]) * 1000.0)))
+                except (TypeError, ValueError):
+                    pass
+            for key in ("response", "text", "content", "output"):
+                v = res.get(key)
+                if isinstance(v, str) and v.strip():
+                    final_text = v.strip()
+                    break
+        elif ev in ("assistant", "message", "delta", "text"):
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, str) and content:
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for blk in content:
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                        text_parts.append(blk["text"])
+            elif isinstance(obj.get("text"), str) and obj.get("text"):
+                text_parts.append(obj["text"])
+    if not final_text and text_parts:
+        final_text = "".join(text_parts).strip()
+    return final_text, usage, dur_ms
+
+
+def generate_text_auto(
+    prompt: str,
+    *,
+    model: str = "gemini-3.5-flash-lite",
+    agy_model: str = "gemini-4-hydrogen",
+    thought_level: str = "low",
+    response_mime_type: str = "",
+    temperature: float | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Generate text using either Gemini API or local `agy` CLI according to `LLM_BACKEND`.
+
+    Returns the same `{ok, text, model, usage, duration_ms, error, backend}` shape on both paths.
+    """
+    if should_use_gemini_api():
+        res = generate_content(
+            [{"role": "user", "parts": [{"text": str(prompt)}]}],
+            model=model,
+            fallback_model="",
+            thought_level=thought_level,
+            enable_web_search=False,
+            response_mime_type=response_mime_type or None,
+            temperature=temperature,
+            timeout=timeout,
+        )
+        res["backend"] = "gemini_api"
+        return res
+
+    # Antigravity CLI (`agy`) path
+    t0 = time.monotonic()
+    resolved_model = resolve_agy_cli_model(agy_model)
+    resolved_effort = resolve_agy_cli_effort(thought_level, default="low")
+    agy_bin = bot_env.resolve_agy_bin() if bot_env is not None else "agy"
+    ok_bin, checked_path, err_bin = (
+        bot_env.check_agy_cli_available(explicit=agy_bin)
+        if bot_env is not None
+        else (True, agy_bin, "")
+    )
+    if not ok_bin:
+        return {
+            "ok": False,
+            "text": "",
+            "model": resolved_model,
+            "usage": {},
+            "duration_ms": 0,
+            "error": err_bin or "agy CLI unavailable",
+            "backend": "agy",
+        }
+
+    timeout_val = max(10.0, float(timeout or 30.0))
+    print_secs = max(8, int(timeout_val - 4))
+    cwd = os.path.join(_SCRIPT_DIR, "chat-sandbox")
+    if not os.path.isdir(cwd):
+        cwd = _SCRIPT_DIR
+    cmd = [
+        checked_path,
+        "--model",
+        resolved_model,
+        "--effort",
+        resolved_effort,
+        "--sandbox",
+        "--disable-slash-commands",
+        "--print-timeout",
+        f"{print_secs}s",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
+    stdin_payload = json.dumps({"event": "user", "message": {"content": str(prompt)}}, ensure_ascii=False) + "\n"
+    try:
+        kwargs: dict[str, Any] = {
+            "cwd": cwd,
+            "env": bot_env.build_subprocess_env() if bot_env is not None else dict(os.environ),
+            "input": stdin_payload,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": timeout_val,
+        }
+        if bot_env is not None:
+            kwargs["creationflags"] = bot_env.subprocess_creationflags()
+        proc = subprocess.run(cmd, **kwargs)
+        dur_ms = max(1, int(round((time.monotonic() - t0) * 1000.0)))
+        reply_text, usage, parsed_dur = _parse_agy_stream_json_text(proc.stdout or "")
+        if parsed_dur > 0:
+            dur_ms = parsed_dur
+        if proc.returncode != 0 or not reply_text:
+            err = (proc.stderr or proc.stdout or f"agy exited with {proc.returncode}").strip()[:240]
+            return {
+                "ok": False,
+                "text": "",
+                "model": resolved_model,
+                "usage": usage,
+                "duration_ms": dur_ms,
+                "error": err,
+                "backend": "agy",
+            }
+        return {
+            "ok": True,
+            "text": reply_text,
+            "model": resolved_model,
+            "usage": usage,
+            "duration_ms": dur_ms,
+            "error": "",
+            "backend": "agy",
+        }
+    except Exception as exc:
+        dur_ms = max(1, int(round((time.monotonic() - t0) * 1000.0)))
+        return {
+            "ok": False,
+            "text": "",
+            "model": resolved_model,
+            "usage": {},
+            "duration_ms": dur_ms,
+            "error": str(exc)[:240],
+            "backend": "agy",
+        }
+
+
 def test_api_key(api_key: str | None = None, model: str | None = None) -> dict[str, Any]:
     """Send a minimal test prompt to verify API key or Vertex AI OAuth credentials."""
     target = (model or get_primary_model()).strip()

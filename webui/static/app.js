@@ -348,6 +348,24 @@ function applyGlobalStatusUI(overview) {
     sysTitle.textContent = overall === 'online' ? '全部服务运行正常' : overall === 'warn' ? `部分服务异常 · ${upCount}/3` : '机器人已停止';
   }
 
+  const isAgyBackend = Boolean(overview.backend?.is_using_agy);
+  const tokRoute = ROUTE_MAP.tokens;
+  if (tokRoute) {
+    tokRoute.label = isAgyBackend ? '用量与额度' : '用量与计费';
+    tokRoute.title = isAgyBackend ? 'Token 用量与 agy 额度追踪' : 'Token 用量与 API 计费';
+    tokRoute.subtitle = isAgyBackend
+      ? 'Antigravity CLI (agy) 5h 滚动窗口与 7 天周用量追踪（Vertex API 计费已暂停）。'
+      : '实时成本统计、$300 试用金余额监控、预算控制与各群消耗明细。';
+    const tokNavLabel = document.querySelector('#sidebar-nav .nav-item[data-route="tokens"] .nav-label');
+    if (tokNavLabel) tokNavLabel.textContent = tokRoute.label;
+    if (currentRoute === 'tokens') {
+      const titleEl = document.getElementById('topbar-title');
+      const subEl = document.getElementById('topbar-subtitle');
+      if (titleEl) titleEl.textContent = tokRoute.title;
+      if (subEl) subEl.textContent = tokRoute.subtitle;
+    }
+  }
+
   const nickname = napcat.nickname || overview.bot?.nickname || '哈基米';
   const uin = napcat.user_id || napcat.qq || overview.bot?.qq || overview.config_summary?.bot_qq || '';
   const nameEl = document.getElementById('sidebar-bot-name');

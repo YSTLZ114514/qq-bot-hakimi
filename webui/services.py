@@ -3429,9 +3429,35 @@ def get_overview(force=False):
     except Exception:
         group_requests_summary = {}
 
+    backend_info = {}
+    try:
+        import billing as _billing_mod
+        backend_info = _billing_mod.get_backend_info() or {}
+    except Exception:
+        raw_bk = (env.get("LLM_BACKEND") or "auto").strip().lower()
+        is_agy_fb = raw_bk in ("agy", "antigravity", "acp", "cli")
+        backend_info = {
+            "backend": "agy" if is_agy_fb else "gemini_api",
+            "is_using_agy": is_agy_fb,
+            "backend_label": "Antigravity CLI (agy)" if is_agy_fb else "Gemini API (Vertex / AI Studio)",
+            "agy_available": False,
+        }
+    is_agy_now = bool(backend_info.get("is_using_agy"))
+    backend_info["active_model"] = (
+        (env.get("AGY_MODEL") or "gemini-4-hydrogen").strip()
+        if is_agy_now
+        else (env.get("GEMINI_MODEL") or "gemini-3.8-flash").strip()
+    )
+    backend_info["active_admin_dm_model"] = (
+        (env.get("AGY_ADMIN_DM_MODEL") or env.get("AGY_MODEL") or "gemini-4-neon").strip()
+        if is_agy_now
+        else (env.get("GEMINI_ADMIN_DM_MODEL") or env.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
+    )
+
     result = {
         "timestamp": _now_iso(),
         "overall": overall,
+        "backend": backend_info,
         "bot": {
             "qq": napcat_service["qq"],
             "qq_id": napcat_service["qq"],

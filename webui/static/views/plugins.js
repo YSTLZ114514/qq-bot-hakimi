@@ -793,8 +793,11 @@ export async function mount(container, ctx) {
       `<span>${p.builtin ? '内置' : '自定义扩展'}</span>`,
     ].filter(Boolean).join('');
 
+    const isAgyMode = Boolean(ctx.state?.overview?.backend?.is_using_agy);
+    const agyDimmedBilling = isAgyMode && p.id === 'billing_guard';
+
     return `
-      <article class="plug-card ${enabled ? '' : 'is-disabled'} ${dirty ? 'is-dirty' : ''} ${focused ? 'is-focused' : ''}" data-plugin-card="${escapeHtml(p.id)}">
+      <article class="plug-card ${enabled ? '' : 'is-disabled'} ${dirty ? 'is-dirty' : ''} ${focused ? 'is-focused' : ''}" data-plugin-card="${escapeHtml(p.id)}" style="${agyDimmedBilling ? 'opacity:0.62;filter:grayscale(0.55);' : ''}">
         <div class="plug-card-body">
           <div class="plug-card-top">
             <div class="plug-card-heading">
@@ -813,6 +816,15 @@ export async function mount(container, ctx) {
 
           ${impact.summary ? `<div class="plug-impact-summary">${escapeHtml(impact.summary)}</div>` : ''}
           <div class="plug-meta">${meta}</div>
+
+          ${agyDimmedBilling ? `
+            <div class="plug-warn-strip">
+              <div class="plug-warn-strip-main">
+                <span class="text-muted">${createIcon('info', 14)}</span>
+                <span>当前为 <strong>agy 订阅模式</strong>，Vertex API 预算拦截与 $300 扣费已暂停（切回 API 模式自动恢复）</span>
+              </div>
+            </div>
+          ` : ''}
 
           ${envDisabled.length > 0 ? `
             <div class="plug-warn-strip">

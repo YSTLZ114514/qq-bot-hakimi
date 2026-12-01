@@ -150,6 +150,31 @@ const AGY_MODEL_PICKER_KEYS = new Set([
   'AGY_MEMORY_MODEL',
 ]);
 
+const ALL_API_ONLY_KEYS = new Set([
+  'GEMINI_MODEL',
+  'GEMINI_ADMIN_DM_MODEL',
+  'GEMINI_FALLBACK_MODEL',
+  'MEMORY_MODEL',
+  'GEMINI_WEB_SEARCH',
+  'GEMINI_API_MODE',
+  'VERTEX_PROJECT_ID',
+  'VERTEX_LOCATION',
+  'VERTEX_CREDENTIALS_JSON',
+  'GEMINI_API_KEY',
+  'GEMINI_API_BASE_URL',
+  'GEMINI_TIMEOUT_SECS',
+  'GEMINI_PROXY',
+  'GEMINI_PROXY_AUTO',
+  'GEMINI_SAFETY_BLOCK_NONE',
+]);
+
+const ALL_AGY_ONLY_KEYS = new Set([
+  'AGY_MODEL',
+  'AGY_ADMIN_DM_MODEL',
+  'AGY_MEMORY_MODEL',
+  'AGY_BIN',
+]);
+
 const API_ONLY_REASONING_KEYS = new Set([
   'GEMINI_MODEL',
   'GEMINI_ADMIN_DM_MODEL',
@@ -812,21 +837,27 @@ export async function mount(container, ctx) {
       `;
     }
 
+    const agyModeNow = isAgyBackendActive();
+    const inactiveForBackend =
+      (agyModeNow && ALL_API_ONLY_KEYS.has(field.key))
+      || (!agyModeNow && ALL_AGY_ONLY_KEYS.has(field.key));
+
     const extraAction = field.key === 'GROUP_WHITELIST_IDS'
       ? `<button type="button" class="link-btn text-xs" data-goto-napcat-wl style="margin-top:6px;color:var(--accent);">在 QQ 连接页按群勾选 ${createIcon('arrowRight', 12)}</button>`
       : '';
 
     return `
-      <div class="setting-row${isStack ? ' setting-row-stack' : ''}${dirty ? ' is-dirty' : ''}" data-row-fid="${escapeHtml(fid)}">
+      <div class="setting-row${isStack ? ' setting-row-stack' : ''}${dirty ? ' is-dirty' : ''}" data-row-fid="${escapeHtml(fid)}" style="${inactiveForBackend ? 'opacity:0.46;filter:grayscale(0.8);' : ''}">
         <div class="setting-info">
           <div class="setting-title-line">
             <span class="setting-label">${escapeHtml(field.label || field.key)}</span>
             <span class="setting-key">${escapeHtml(field.source === 'toml' ? `config.toml · ${field.key}` : field.key)}</span>
+            ${inactiveForBackend ? `<span class="badge badge-sm">${agyModeNow ? '仅 API 模式生效' : '仅 agy 模式生效'}</span>` : ''}
           </div>
           ${field.desc ? `<div class="setting-desc">${escapeHtml(field.desc)}</div>` : ''}
           ${extraAction}
         </div>
-        <div class="setting-control">${controlHtml}</div>
+        <div class="setting-control" style="${inactiveForBackend ? 'pointer-events:none;' : ''}">${controlHtml}</div>
       </div>
     `;
   }
@@ -1105,23 +1136,27 @@ export async function mount(container, ctx) {
       const inactiveBackendFields = agyMode
         ? allCommon.filter((f) => API_ONLY_REASONING_KEYS.has(f.key))
         : allCommon.filter((f) => AGY_MODEL_PICKER_KEYS.has(f.key));
-      const backendBanner = agyMode
-        ? `
-          <div class="alert-banner">
-            <div class="row-sm">
-              <span class="badge badge-sm badge-primary">agy 订阅模式</span>
-              <span>当前走本地 Antigravity CLI（<code>agy</code>），下方仅展示 agy 实际可用的模型与思考深度；已下架的 <code>3.8-flash</code> / <code>3.5-flash-lite</code> 等 API 专属参数已自动折叠置灰。</span>
+      const backendBanner = `
+        <div class="card">
+          <div class="card-body row-between" style="flex-wrap:wrap;gap:12px;">
+            <div class="stack-xs" style="min-width:0;">
+              <div class="row-sm" style="align-items:center;flex-wrap:wrap;">
+                <span class="font-semibold text-sm">当前模型来源：</span>
+                <span class="badge ${agyMode ? 'badge-primary' : 'badge-success'}">${agyMode ? 'Antigravity CLI (agy · 订阅模式)' : 'Gemini API (Vertex / AI Studio)'}</span>
+              </div>
+              <div class="text-xs text-muted">
+                ${agyMode
+                  ? '已隐藏并置灰全部 Vertex / Gemini API 专属模型（如 3.8-flash / 3.5-flash-lite）与密钥配置，下方仅展示 agy 可用选项。'
+                  : '当前使用 Vertex AI / Gemini API 模式，agy 专属模型配置已置灰；切换后保存并重启即可生效。'}
+              </div>
+            </div>
+            <div class="segment-group" role="group" aria-label="模型后端切换">
+              <button type="button" class="segment-btn ${agyMode ? 'active' : ''}" data-set-quick-backend="agy">Antigravity CLI (agy)</button>
+              <button type="button" class="segment-btn ${!agyMode ? 'active' : ''}" data-set-quick-backend="gemini_api">Gemini API (Vertex)</button>
             </div>
           </div>
-        `
-        : `
-          <div class="alert-banner">
-            <div class="row-sm">
-              <span class="badge badge-sm badge-success">Gemini API 模式</span>
-              <span>当前直连 Vertex AI / Google AI Studio API；如需切换本地 <code>agy</code> CLI，可在「用量与计费」一键切换或展开下方高级选项修改 <code>LLM_BACKEND</code>。</span>
-            </div>
-          </div>
-        `;
+        </div>
+      `;
       html = `
         <div class="stack-lg">
           ${backendBanner}
@@ -1244,6 +1279,20 @@ export async function mount(container, ctx) {
   function bindBodyEvents() {
     const body = container.querySelector('#set-body');
     if (!body) return;
+
+    // Quick backend switch buttons in reasoning tab
+    body.querySelectorAll('[data-set-quick-backend]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.setQuickBackend;
+        if (!target) return;
+        const bkField = fieldMap.get('env:LLM_BACKEND');
+        if (bkField) {
+          setVal(bkField, target);
+          updateTabDirtyDots();
+          renderBody();
+        }
+      });
+    });
 
     // Presets interactions
     body.querySelector('#set-toggle-preset-form')?.addEventListener('click', () => {

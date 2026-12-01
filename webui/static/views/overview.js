@@ -289,6 +289,12 @@ export async function mount(container, ctx) {
 
     renderHeaderActions(botRunning);
 
+    const bk = overview.backend && typeof overview.backend === 'object' ? overview.backend : {};
+    const isAgy = Boolean(bk.is_using_agy);
+    const agyReady = Boolean(bk.agy_available);
+    const activeModelLabel = bk.active_model || (isAgy ? 'gemini-4-hydrogen' : 'gemini-3.8-flash');
+    const activeDmModelLabel = bk.active_admin_dm_model || (isAgy ? 'gemini-4-neon' : 'gemini-4-hydrogen');
+
     const nickname = napcat.nickname || bot.nickname || '哈基米';
     const uin = napcat.user_id || napcat.qq || bot.qq || '';
     const avatar = avatarUrl(uin);
@@ -373,6 +379,40 @@ export async function mount(container, ctx) {
           </div>
         </section>
 
+        <section class="card" id="ov-backend-card">
+          <div class="card-body row-between" style="flex-wrap:wrap;gap:14px;">
+            <div class="stack-xs" style="min-width:0;">
+              <div class="row-sm" style="align-items:center;flex-wrap:wrap;">
+                <span class="font-semibold text-sm">模型来源</span>
+                <span class="badge ${isAgy ? 'badge-primary' : 'badge-success'}">${isAgy ? 'Antigravity CLI (agy · 订阅模式)' : 'Gemini API (Vertex / AI Studio)'}</span>
+                <span class="badge badge-sm">群聊：${escapeHtml(activeModelLabel)}</span>
+                <span class="badge badge-sm">私聊：${escapeHtml(activeDmModelLabel)}</span>
+                <span class="badge badge-sm ${agyReady ? 'badge-success' : 'badge-warning'}" title="${escapeHtml(bk.agy_reason || '')}">
+                  本地 agy：${agyReady ? '已就绪' : '未就绪'}
+                </span>
+              </div>
+              <div class="text-xs text-muted">
+                ${isAgy
+                  ? '当前运行于 agy 订阅模式（$0 API 消耗），Vertex API 计费与 API 专属模型选项已自动置灰；可随时一键切回 Vertex API。'
+                  : '当前直连 Gemini / Vertex AI API（消耗 API 额度或 $300 赠金）；若本机已登录 agy CLI，可随时一键切换为订阅模式。'}
+              </div>
+            </div>
+            <div class="row-sm" style="flex-wrap:wrap;">
+              <div class="segment-group" role="group" aria-label="模型后端切换">
+                <button type="button" class="segment-btn ${isAgy ? 'active' : ''}" data-ov-switch-backend="agy" ${dis || isAgy ? 'disabled' : ''} title="${agyReady ? '切换为本地 Antigravity CLI (agy)' : escapeHtml(bk.agy_reason || '需先安装并登录 agy CLI')}">
+                  Antigravity CLI (agy)
+                </button>
+                <button type="button" class="segment-btn ${!isAgy ? 'active' : ''}" data-ov-switch-backend="gemini_api" ${dis || !isAgy ? 'disabled' : ''}>
+                  Gemini API (Vertex)
+                </button>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" data-ov-nav="settings" data-ov-tab="reasoning">
+                模型设置 ${createIcon('arrowRight', 13)}
+              </button>
+            </div>
+          </div>
+        </section>
+
         <section class="kpi-strip">
           <div class="kpi">
             <span class="kpi-label">处理轮次</span>
@@ -400,7 +440,7 @@ export async function mount(container, ctx) {
           <div class="section-head">
             <div>
               <h2 class="section-title">服务链路</h2>
-              <p class="section-desc">QQ 消息经 SnowLuma (OneBot v11) → ws-guard → cc-connect 交给 Gemini API 处理。</p>
+              <p class="section-desc">QQ 消息经 SnowLuma (OneBot v11) → ws-guard → cc-connect 交给 ${isAgy ? 'Antigravity CLI (agy)' : 'Gemini API (Vertex)'} 处理。</p>
             </div>
             ${checks.length ? `<button type="button" class="link-btn" id="ov-toggle-health">${showHealthDetails ? '收起体检明细' : `体检明细 · ${passedChecks}/${checks.length} 通过`} ${createIcon(showHealthDetails ? 'chevronUp' : 'chevronDown', 14)}</button>` : ''}
           </div>
@@ -552,7 +592,7 @@ export async function mount(container, ctx) {
                 ${tokPrimaryVal > 0 ? `
                   <span class="badge ${tokSilentPct >= 70 ? 'badge-amber' : ''}">沉默监听 ${tokSilentPct.toFixed(1)}%</span>
                   ${tokCacheHit !== null ? `<span class="badge badge-success">缓存命中 ${tokCacheHit.toFixed(1)}%</span>` : ''}
-                  <span class="badge">${escapeHtml(String(tok?.all_time_groups ?? 0))} 个计费群</span>
+                  <span class="badge">${escapeHtml(String(tok?.all_time_groups ?? 0))} 个${isAgy ? '活跃' : '计费'}群</span>
                 ` : '<span class="text-sm text-muted">暂无 Token 消耗记录，收到新消息后将自动累计。</span>'}
               </div>
             </div>
@@ -683,6 +723,39 @@ export async function mount(container, ctx) {
         }
       });
     }
+
+    container.querySelectorAll('[data-ov-switch-backend]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const target = btn.dataset.ovSwitchBackend;
+        if (!target || busyAction) return;
+        const label = target === 'agy' ? 'Antigravity CLI (agy · 订阅模式)' : 'Gemini API (Vertex / AI Studio)';
+        const ok = await confirmModal({
+          title: `切换模型来源为 ${label}？`,
+          message: `将更新 LLM_BACKEND=${target} 并自动重启机器人以立即生效（约 5 秒恢复）。`,
+          confirmText: '确认切换并重启',
+        });
+        if (!ok || destroyed) return;
+        busyAction = `switch-${target}`;
+        render();
+        try {
+          await apiPost('/api/billing/switch-backend', { backend: target, restart: true });
+          if (destroyed) return;
+          showToast(`已切换为 ${label}，机器人正在重启（约 5 秒后恢复）`, 'success');
+          await fetchData({ silent: true, forceOverview: true, syncGlobal: true });
+          if (followTimer) clearTimeout(followTimer);
+          followTimer = setTimeout(() => {
+            if (!destroyed) fetchData({ silent: true, forceOverview: true, syncGlobal: true });
+          }, 4000);
+        } catch (err) {
+          if (!destroyed) showToast(`切换失败：${err.message}`, 'error');
+        } finally {
+          if (!destroyed) {
+            busyAction = '';
+            render();
+          }
+        }
+      });
+    });
 
     container.querySelectorAll('[data-ov-token-chat]').forEach((el) => {
       el.addEventListener('click', (e) => {

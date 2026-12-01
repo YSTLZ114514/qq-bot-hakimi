@@ -269,7 +269,7 @@ export async function mount(container, ctx) {
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;align-items:end;">
               <label class="form-group">
                 <span class="row-sm text-sm"><input type="checkbox" name="bili_auto_browse" ${cfg.bili_auto_browse ? 'checked' : ''} /> 定时后台逛 B 站</span>
-                <span class="text-xs text-muted mt-4">极低成本 3.5-flash-lite</span>
+                <span class="text-xs text-muted mt-4">API 用 3.5-flash-lite / agy 自动用 4-hydrogen</span>
               </label>
               <label class="form-group">
                 <span class="text-xs text-muted">逛站间隔（小时）</span>

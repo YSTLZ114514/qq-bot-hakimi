@@ -74,6 +74,9 @@ _TEMPLATE_DUMMY_VALUES = frozenset({
     "1234567890",
     "2854196310",
     "root",
+    "Dekozako",
+    "哈基米",
+    "小哈基米",
 })
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0", ""})
@@ -254,16 +257,30 @@ def _load_forbidden_strings():
                 except Exception:
                     pass
 
-    # 5. Local project path, user home path & username
+    # 5. Local project path, user home path & path-scoped OS username patterns
     _add(PROJECT_DIR)
+    _add(PROJECT_DIR.replace("\\", "/"))
     home_dir = os.path.expanduser("~")
+    usernames = set()
     if home_dir and home_dir != "~":
         _add(home_dir)
-        _add(os.path.basename(home_dir.rstrip("/\\")))
+        _add(home_dir.replace("\\", "/"))
+        usernames.add(os.path.basename(home_dir.rstrip("/\\")))
     try:
-        _add(getpass.getuser())
+        usernames.add(getpass.getuser())
     except Exception:
         pass
+    for u in sorted(usernames):
+        if u and u not in _TEMPLATE_DUMMY_VALUES:
+            for pat in (
+                f"/{u}/",
+                f"\\{u}\\",
+                f"/Users/{u}",
+                f"/home/{u}",
+                f"C:\\Users\\{u}",
+                f"C:/Users/{u}",
+            ):
+                _add(pat)
 
     # 6. Optional local gitignored .build_secrets.local (one secret/nickname per line)
     local_secrets_file = os.path.join(PROJECT_DIR, ".build_secrets.local")
@@ -394,10 +411,34 @@ def _touch_gitkeep(path):
             f.write("")
 
 
-def _ensure_cc_connect_binaries(rebuild=False):
+def _read_clean_workspace_gemini_md():
+    """Return clean tracked workspace/GEMINI.md from git HEAD when available (avoiding local PII edits)."""
+    try:
+        raw = subprocess.check_output(
+            ["git", "-C", PROJECT_DIR, "show", "HEAD:workspace/GEMINI.md"],
+            stderr=subprocess.DEVNULL,
+        )
+        if raw and raw.strip():
+            return raw
+    except Exception:
+        pass
+    with open(os.path.join(PROJECT_DIR, "workspace", "GEMINI.md"), "rb") as f:
+        return f.read()
+
+
+def _ensure_cc_connect_binaries(rebuild=False, windows_only=False):
     mac_bin = os.path.join(BIN_DIR, "cc-connect-darwin-universal")
     win_bin = os.path.join(BIN_DIR, "cc-connect-windows-amd64.exe")
     patch_file = os.path.join(PROJECT_DIR, "patches", "cc-connect-local.patch")
+
+    if windows_only and not rebuild:
+        local_win = os.path.join(PROJECT_DIR, ".tools", "cc-connect.exe")
+        if os.path.isfile(win_bin):
+            return None, win_bin
+        if os.path.isfile(local_win):
+            print(f"[build] 复用本机已编译的 Windows cc-connect: {local_win}")
+            return None, local_win
+
     if not rebuild and os.path.isfile(mac_bin) and os.path.isfile(win_bin):
         if os.path.isfile(patch_file):
             patch_mtime = os.path.getmtime(patch_file)
@@ -417,11 +458,15 @@ def _ensure_cc_connect_binaries(rebuild=False):
     arm64_out = os.path.join(BIN_DIR, "cc-connect-darwin-arm64")
     amd64_out = os.path.join(BIN_DIR, "cc-connect-darwin-amd64")
 
-    targets = [
-        ("darwin", "arm64", arm64_out),
-        ("darwin", "amd64", amd64_out),
-        ("windows", "amd64", win_bin),
-    ]
+    targets = (
+        [("windows", "amd64", win_bin)]
+        if windows_only
+        else [
+            ("darwin", "arm64", arm64_out),
+            ("darwin", "amd64", amd64_out),
+            ("windows", "amd64", win_bin),
+        ]
+    )
     for goos, goarch, out_path in targets:
         print(f"[build] 正在交叉编译 cc-connect ({goos}/{goarch})...")
         env = os.environ.copy()
@@ -442,6 +487,9 @@ def _ensure_cc_connect_binaries(rebuild=False):
             env=env,
             check=True,
         )
+
+    if windows_only:
+        return None, win_bin
 
     print("[build] 合并 macOS Universal Binary (arm64 + x86_64)...")
     subprocess.run(
@@ -477,10 +525,13 @@ def _stage_common(stage_root):
         os.path.join(stage_root, "webui"),
     )
 
-    # 3. Persona (GEMINI.md ONLY — never copy personal files from workspace/)
-    gemini_md = os.path.join(PROJECT_DIR, "workspace", "GEMINI.md")
-    _copy_file(gemini_md, os.path.join(stage_root, "workspace", "GEMINI.md"))
-    _copy_file(gemini_md, os.path.join(stage_root, "chat-sandbox", "GEMINI.md"))
+    # 3. Persona (clean tracked GEMINI.md ONLY — never copy personal files from workspace/)
+    gemini_bytes = _read_clean_workspace_gemini_md()
+    for dst_rel in (os.path.join("workspace", "GEMINI.md"), os.path.join("chat-sandbox", "GEMINI.md")):
+        dst_path = os.path.join(stage_root, dst_rel)
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        with open(dst_path, "wb") as gf:
+            gf.write(gemini_bytes)
 
     # 4. Sanitized docs & patches
     tpl_dir = os.path.join(INSTALLER_DIR, "templates")
@@ -492,14 +543,16 @@ def _stage_common(stage_root):
         os.path.join(PROJECT_DIR, "patches", "cc-connect-local.patch"),
         os.path.join(stage_root, "patches", "cc-connect-local.patch"),
     )
+    root_readme = os.path.join(PROJECT_DIR, "README.md")
     _copy_file(
-        os.path.join(tpl_dir, "README_PACKAGE.md"),
+        root_readme if os.path.isfile(root_readme) else os.path.join(tpl_dir, "README_PACKAGE.md"),
         os.path.join(stage_root, "README.md"),
     )
 
-    # 5. Clean config templates
+    # 5. Clean config templates (prefer up-to-date root bot.env.example)
+    root_env_tpl = os.path.join(PROJECT_DIR, "bot.env.example")
     _copy_file(
-        os.path.join(tpl_dir, "bot.env.example"),
+        root_env_tpl if os.path.isfile(root_env_tpl) else os.path.join(tpl_dir, "bot.env.example"),
         os.path.join(stage_root, "bot.env.example"),
     )
     _copy_file(
@@ -760,31 +813,36 @@ def main():
     parser = argparse.ArgumentParser(description="构建 QQ 机器人「哈基米」macOS 与 Windows 懒人安装包")
     parser.add_argument("--rebuild-go", action="store_true", help="强制重新交叉编译 cc-connect 二进制")
     parser.add_argument("--no-dmg", action="store_true", help="跳过 macOS .dmg 生成，仅生成 .zip")
+    parser.add_argument("--windows-only", action="store_true", help="仅构建 Windows x64 懒人包")
     args = parser.parse_args()
 
-    mac_bin, win_bin = _ensure_cc_connect_binaries(rebuild=args.rebuild_go)
+    mac_bin, win_bin = _ensure_cc_connect_binaries(
+        rebuild=args.rebuild_go,
+        windows_only=args.windows_only,
+    )
     os.makedirs(DIST_DIR, exist_ok=True)
 
     artifacts = []
 
     with tempfile.TemporaryDirectory(prefix="qqbot-stage-") as tmp_root:
-        # ---- macOS ----
-        mac_stage_parent = os.path.join(tmp_root, "mac")
-        mac_stage = os.path.join(mac_stage_parent, PKG_FOLDER_NAME)
-        os.makedirs(mac_stage, exist_ok=True)
-        print("[stage] 正在组装 macOS 通用版 (Apple Silicon + Intel)...")
-        _stage_macos(mac_stage, mac_bin)
-        audit_staged_package(mac_stage, "macos")
+        if not args.windows_only:
+            # ---- macOS ----
+            mac_stage_parent = os.path.join(tmp_root, "mac")
+            mac_stage = os.path.join(mac_stage_parent, PKG_FOLDER_NAME)
+            os.makedirs(mac_stage, exist_ok=True)
+            print("[stage] 正在组装 macOS 通用版 (Apple Silicon + Intel)...")
+            _stage_macos(mac_stage, mac_bin)
+            audit_staged_package(mac_stage, "macos")
 
-        mac_zip = os.path.join(DIST_DIR, MAC_ZIP_NAME)
-        create_zip_archive(mac_stage_parent, PKG_FOLDER_NAME, mac_zip, preserve_unix_perms=True)
-        artifacts.append(mac_zip)
+            mac_zip = os.path.join(DIST_DIR, MAC_ZIP_NAME)
+            create_zip_archive(mac_stage_parent, PKG_FOLDER_NAME, mac_zip, preserve_unix_perms=True)
+            artifacts.append(mac_zip)
 
-        if not args.no_dmg:
-            mac_dmg = os.path.join(DIST_DIR, MAC_DMG_NAME)
-            create_macos_dmg(mac_stage_parent, PKG_FOLDER_NAME, mac_dmg)
-            if os.path.isfile(mac_dmg):
-                artifacts.append(mac_dmg)
+            if not args.no_dmg:
+                mac_dmg = os.path.join(DIST_DIR, MAC_DMG_NAME)
+                create_macos_dmg(mac_stage_parent, PKG_FOLDER_NAME, mac_dmg)
+                if os.path.isfile(mac_dmg):
+                    artifacts.append(mac_dmg)
 
         # ---- Windows ----
         win_stage_parent = os.path.join(tmp_root, "win")

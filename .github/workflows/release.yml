@@ -1,0 +1,87 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Run full unit test suite
+        run: python3 -m unittest discover -s tests
+
+      - name: Clone & patch upstream cc-connect
+        run: |
+          mkdir -p .tools
+          git clone https://github.com/chenhg5/cc-connect.git .tools/cc-connect-src
+          cd .tools/cc-connect-src
+          git checkout 8f442161
+          git apply ../../patches/cc-connect-local.patch
+
+      - name: Build sanitized Windows & macOS packages
+        run: |
+          chmod +x installer/macos/*.command installer/macos/*.sh || true
+          python3 build_packages.py --rebuild-go
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          python3 -c '
+          notes = """## QQ 机器人「哈基米」正式发布（双后端增强版）
+
+          > 基于上游 `hlulu123/qq-bot-hakimi` 深度增强，内置预编译补丁版 `cc-connect`（支持 Windows x64 与 macOS Apple Silicon / Intel 通用版），解压即可按向导开跑。
+
+          ### 核心亮点
+          - **双模型后端 & 300 美元限额自动切换 `agy` CLI**：支持 Vertex AI（消耗 GCP 300 美元赠金）、AI Studio API Key 直连与本地官方 `agy acp` 一键无缝切换（首页总览 & 私聊 `/切换agy` `/切换api`），并支持到额或触发 Vertex 403 Spend Cap 自动切 `agy` 重启续跑。
+          - **API 实时计费 & `agy` 5h/周用量追踪**：精确核算 Gemini 4 全系 + 3.8 Flash（含 2027 调价适配）+ 3.5 Flash-Lite 费用；切到 `agy` 订阅模式后自动置灰 Vertex 计费并展示本机 5h 滚动窗口与 7 天周用量。
+          - **全站后端感知 Web 控制台**：主页直接切换 `agy` / Vertex；`agy` 模式下自动隐藏并置灰 `3.8-flash` 等 API 专属模型与密钥选项，仅展示 `agy` 实测可用模型（`gemini-4-hydrogen` / `gemini-4-neon` / `gemini-4-carbon` / Claude 5.5）。
+          - **高拟真群聊与防骚扰**：0~100「AI 发言欲望」实时旋钮（`/发言欲望`）、群聊主人发言必回、`quiet_sleep_hours` 定时休眠/夜间降频插件、AI 自主拉黑私信/群临时会话（`[[BLOCK_DM:...]]` 0-Token 拦截）。
+          - **主动陪伴、每日日记与 B 站摸鱼足迹**：内置 21 个热重载插件，支持早晚安问候、心情日记、群黑话词典、B 站视频解析、定时逛站记笔记与评论精确楼层直达链接。
+          - **稳定性与隐私审计**：修复记忆引擎 `flash-lite` 复读死循环、坏批次熔断、Windows 回环代理绕过，并通过 150 项自动化单元测试与全量隐私脱敏审计。
+
+          ### 下载说明
+          - **Windows 10/11 (x64)**：下载 `QQ机器人-哈基米-Windows-x64懒人包.zip`，解压后双击 `1-一键安装与配置.bat` 即可开始。
+          - **macOS (Apple Silicon + Intel 通用)**：下载 `QQ机器人-哈基米-macOS-通用版.dmg`（或 `.zip`），拖入本地目录后双击 `1-一键安装与配置.command`。
+          - **校验文件**：`SHA256SUMS.txt` 提供全部压缩包的 SHA-256 校验值。
+          """
+          import textwrap
+          with open("/tmp/release_notes.md", "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent(notes).lstrip())
+          '
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+            gh release edit "$TAG_NAME" --title "QQ 机器人「哈基米」$TAG_NAME（双后端增强版）" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG_NAME" dist/* \
+              --title "QQ 机器人「哈基米」$TAG_NAME（双后端增强版）" \
+              --notes-file /tmp/release_notes.md
+          fi

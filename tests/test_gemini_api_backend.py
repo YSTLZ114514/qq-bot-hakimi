@@ -10,12 +10,14 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 import gemini_api_client  # noqa: E402
+import gemini_acp_backend  # noqa: E402
 from memory_engine import consolidate  # noqa: E402
 
 
@@ -160,6 +162,60 @@ class TestGeminiApiBackend(unittest.TestCase):
         )
         self.assertIsInstance(parsed, dict)
         self.assertTrue(parsed.get("ok"))
+
+    def test_failed_request_reports_last_attempted_model(self):
+        for statuses, expected in [([403], "primary"), ([503, 403], "fallback")]:
+            with self.subTest(statuses=statuses), patch.object(
+                gemini_api_client, "_http_post_gemini",
+                side_effect=[(status, None, "request failed") for status in statuses],
+            ) as post:
+                res = gemini_api_client.generate_content([], model="primary", fallback_model="fallback")
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["model"], expected)
+                self.assertEqual(post.call_count, len(statuses))
+
+    def test_blocked_and_empty_responses_are_failures(self):
+        for data, reason in [
+            ({"promptFeedback": {"blockReason": "SAFETY"}}, "BLOCKED:SAFETY"),
+            ({"candidates": [{"finishReason": "SAFETY", "content": {"parts": [{"text": "partial"}]}}]}, "SAFETY"),
+            ({"candidates": []}, "NO_CANDIDATES"),
+        ]:
+            with self.subTest(reason=reason), patch.object(
+                gemini_api_client, "_http_post_gemini", return_value=(200, data, ""),
+            ) as post:
+                res = gemini_api_client.generate_content([])
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["text"], "")
+                self.assertIn(reason, res["error"])
+                post.assert_called_once()
+
+    def test_failed_turn_and_compaction_preserve_history(self):
+        server = gemini_acp_backend.GeminiAcpServer()
+        st = gemini_acp_backend.SessionState("test", "", "primary", "low")
+        history = [{"role": "user", "parts": [{"text": str(i)}]} for i in range(10)]
+        st.contents = history.copy()
+        res = {"ok": False, "error": "BLOCKED:SAFETY", "usage": {"promptTokenCount": 12}}
+        with patch.object(gemini_api_client, "generate_content", return_value=res), patch.object(
+            server, "send"
+        ) as send, patch.object(st, "save") as save:
+            for prompt in ["hello", "/compact"]:
+                server._run_prompt_serial(1, st, [{"type": "text", "text": prompt}])
+                self.assertEqual(st.contents, history)
+                self.assertEqual(send.call_args.args[0]["result"]["usage"], res["usage"])
+            save.assert_not_called()
+
+    def test_web_search_permission_errors_disable_search(self):
+        plugins, permissions = Mock(), Mock()
+        with patch.object(gemini_api_client, "web_search_env_enabled", return_value=True), patch.object(
+            gemini_acp_backend, "bot_plugins", plugins
+        ), patch.object(gemini_acp_backend, "bot_permissions", permissions):
+            plugins.is_enabled.side_effect = RuntimeError("unavailable")
+            self.assertFalse(gemini_acp_backend._should_enable_web_search())
+            permissions.is_allowed.assert_not_called()
+            plugins.is_enabled.side_effect = None
+            plugins.is_enabled.return_value = True
+            permissions.is_allowed.side_effect = RuntimeError("unavailable")
+            self.assertFalse(gemini_acp_backend._should_enable_web_search())
 
     def test_acp_stdio_protocol_roundtrip(self):
         env = os.environ.copy()

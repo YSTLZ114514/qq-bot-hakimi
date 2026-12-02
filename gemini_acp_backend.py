@@ -174,24 +174,19 @@ def _should_enable_web_search(
 ) -> bool:
     if not gemini_api_client.web_search_env_enabled():
         return False
-    if bot_plugins is not None:
-        try:
-            if not bot_plugins.is_enabled("web_search"):
-                return False
-        except Exception:
-            pass
-    if bot_permissions is not None:
-        try:
-            if not bot_permissions.is_allowed(
-                "web_search",
-                actor_role=actor_role or "member",
-                group_id=group_id,
-                is_dm=bool(is_dm),
-            ):
-                return False
-        except Exception:
-            pass
-    return True
+    if bot_plugins is None or bot_permissions is None:
+        sys.stderr.write("[gemini-acp] web search disabled: permission or plugin module unavailable\n")
+        return False
+    try:
+        return bot_plugins.is_enabled("web_search") and bot_permissions.is_allowed(
+            "web_search",
+            actor_role=actor_role or "member",
+            group_id=group_id,
+            is_dm=bool(is_dm),
+        )
+    except Exception as exc:
+        sys.stderr.write(f"[gemini-acp] web search permission check failed: {exc}\n")
+        return False
 
 
 def _strip_old_images(contents: list[dict[str, Any]], keep_last_user_turns: int = KEEP_IMAGE_TURNS) -> list[dict[str, Any]]:
@@ -522,14 +517,17 @@ class GeminiAcpServer:
             timeout=60.0,
         )
         summary = (res.get("text") or "").strip() if res.get("ok") else ""
+        if not summary:
+            error = res.get("error") or "Gemini returned an empty summary"
+            sys.stderr.write(f"[gemini-acp] compact failed: {error}\n")
+            self.emit_text(sid, "上下文压缩失败，已保留原对话。")
+            self.send_result(msg_id, {"stopReason": "end_turn", "usage": res.get("usage") or {}})
+            return
         with st.lock:
-            if summary:
-                st.contents = [
-                    {"role": "user", "parts": [{"text": f"[此前对话摘要]\n{summary}"}]},
-                    {"role": "model", "parts": [{"text": "好的，我记住了上面的前文摘要。"}]},
-                ]
-            else:
-                st.contents = st.contents[-6:]
+            st.contents = [
+                {"role": "user", "parts": [{"text": f"[此前对话摘要]\n{summary}"}]},
+                {"role": "model", "parts": [{"text": "好的，我记住了上面的前文摘要。"}]},
+            ]
             st.last_used_tokens = max(500, len(summary) * 2)
             st.save()
         self.emit_usage(sid, st.last_used_tokens)
@@ -627,7 +625,7 @@ class GeminiAcpServer:
             sys.stderr.write(f"[gemini-acp] session={sid} API error: {err_text}\n")
             sys.stderr.flush()
             self.emit_text(sid, f"[Gemini API 错误] {err_text}")
-            self.send_result(msg_id, {"stopReason": "end_turn"})
+            self.send_result(msg_id, {"stopReason": "end_turn", "usage": res.get("usage") or {}})
             return
 
         reply_text = (res.get("text") or "").strip()

@@ -97,6 +97,10 @@ _SAFETY_CATEGORIES = (
 )
 
 _RETRYABLE_HTTP_CODES = frozenset({404, 408, 429, 500, 502, 503, 504})
+_BLOCKED_FINISH_REASONS = frozenset({
+    "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+    "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "MODEL_ARMOR",
+})
 
 
 def _reload_bot_env_value(key: str, default: str = "") -> str:
@@ -828,16 +832,22 @@ def generate_content(
 
         if code == 200 and isinstance(data, dict):
             text, finish_reason = _extract_response_text(data)
+            blocked = finish_reason.startswith("BLOCKED:") or finish_reason in _BLOCKED_FINISH_REASONS
+            error = ""
+            if blocked:
+                error = f"Gemini blocked the turn ({finish_reason})"
+            elif not text.strip():
+                error = f"Gemini returned no visible text ({finish_reason})"
             usage = normalize_usage(data)
             dur_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
             return {
-                "ok": True,
-                "text": text,
+                "ok": not error,
+                "text": "" if error else text,
                 "model": cur_model,
                 "finish_reason": finish_reason,
                 "usage": usage,
                 "duration_ms": dur_ms,
-                "error": "",
+                "error": error,
                 "status_code": 200,
             }
 
@@ -858,7 +868,7 @@ def generate_content(
     return {
         "ok": False,
         "text": "",
-        "model": model_chain[-1],
+        "model": cur_model,
         "finish_reason": "ERROR",
         "usage": {},
         "duration_ms": dur_ms,

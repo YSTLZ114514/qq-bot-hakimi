@@ -20,6 +20,7 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
+import gemini_acp_backend  # noqa: E402
 import prompt_diet  # noqa: E402
 
 
@@ -182,10 +183,22 @@ for line in sys.stdin:
         res = {"sessionId": "sess-1", "configOptions": []}
     elif method == "session/prompt":
         sid = msg["params"]["sessionId"]
+        ptxt = ""
+        for blk in (msg["params"].get("prompt") or []):
+            if isinstance(blk, dict) and blk.get("type") == "text":
+                ptxt += str(blk.get("text") or "")
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(msg["params"]["prompt"], ensure_ascii=False) + "\n")
+        if "TRIGGER_EXPLICIT_REPLY" in ptxt:
+            reply_txt = "[[QQ:reply msg_id=101]]早说过不行喵"
+        elif "TRIGGER_NEG_EXPLICIT" in ptxt:
+            reply_txt = "[[QQ:reply msg_id=-1504511739]]确实离谱喵"
+        elif "TRIGGER_PLAIN_REPLY" in ptxt:
+            reply_txt = "这话你自己信吗喵"
+        else:
+            reply_txt = "NO_REPLY"
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
-              "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NO_REPLY"}}}}), flush=True)
+              "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply_txt}}}}), flush=True)
         res = {"stopReason": "end_turn"}
     else:
         res = {}
@@ -208,6 +221,12 @@ if os.environ.get("FAKE_NAPCAT_FILE"):
         ep = str(endpoint).strip("/")
         if ep == "get_group_msg_history":
             return True, {"messages": state["messages"]}, ""
+        if ep == "get_msg":
+            want = str((payload or {}).get("message_id") or "")
+            for m in state["messages"]:
+                if str(m.get("message_id") or "") == want:
+                    return True, m, ""
+            return False, None, "not found"
         if ep == "get_group_member_list":
             return True, [], ""
         if ep == "get_group_list":
@@ -309,6 +328,7 @@ class TestWrapperEndToEnd(unittest.TestCase):
             env=env, cwd=self.tmp, text=True, encoding="utf-8", bufsize=1,
         )
         self.out = queue.Queue()
+        self.chunks = []
         threading.Thread(target=self._pump, daemon=True).start()
         self.seq = 0
 
@@ -317,7 +337,12 @@ class TestWrapperEndToEnd(unittest.TestCase):
             line = line.strip()
             if line:
                 try:
-                    self.out.put(json.loads(line))
+                    obj = json.loads(line)
+                    if obj.get("method") == "session/update":
+                        upd = (obj.get("params") or {}).get("update") or {}
+                        if upd.get("sessionUpdate") == "agent_message_chunk":
+                            self.chunks.append(str((upd.get("content") or {}).get("text") or ""))
+                    self.out.put(obj)
                 except ValueError:
                     pass
 
@@ -389,9 +414,10 @@ class TestWrapperEndToEnd(unittest.TestCase):
         self.assertEqual(self.prompt(20000001, "甲", "今天中午吃什么呢大家")["result"]["stopReason"], "end_turn")
         t1, n = self.last_prompt()
         self.assertEqual(n, 1)
-        for must in ("[本轮状态: 群聊·潜水", "[状态说明", "[回复风格", "[群聊监听状态·潜水",
+        for must in ("[本轮状态: 群聊·潜水", "本条消息ID #103", "动作权限按「", "[状态说明", "[回复风格", "[群聊监听状态·潜水",
                      "[群聊近期消息记录", "[群成员:", "乙=20000002", "早上好呀", "今天天气真不错"):
             self.assertIn(must, t1)
+        self.assertEqual(gemini_acp_backend._infer_turn_context(t1, os.path.join(self.tmp, "sandbox")), ("autonomous", str(GID), False))
         self.assertEqual(t1.count("今天中午吃什么呢大家"), 1)  # only as the message body
         done = self.udp_done()
         self.assertEqual(done["done_chat_key"], f"g:{GID}")
@@ -424,6 +450,82 @@ class TestWrapperEndToEnd(unittest.TestCase):
         t3, _ = self.last_prompt()
         for must in ("[状态说明", "[回复风格", "[群聊近期消息记录", "[群成员:", "丁=20000004", "早上好呀"):
             self.assertIn(must, t3)
+
+    def test_direct_group_auto_quote_and_explicit_quote(self):
+        now = time.time()
+        self.rpc("initialize", {"protocolVersion": 1})
+        self.assertEqual(self.rpc("session/new", {"cwd": self.tmp, "mcpServers": []})["result"]["sessionId"], "sess-1")
+
+        # 1) Direct addressed message where model omits [[QQ:reply ...]] -> wrapper auto-prepends [CQ:reply,id=103]
+        msgs = [
+            _gmsg(101, 20000002, "乙", "我觉得这个设定强无敌", now - 20),
+            _gmsg(103, 20000001, "甲", "哈基米你怎么看 TRIGGER_PLAIN_REPLY", now),
+        ]
+        self.set_messages(msgs)
+        self.chunks.clear()
+        self.assertEqual(self.prompt(20000001, "甲", "哈基米你怎么看 TRIGGER_PLAIN_REPLY")["result"]["stopReason"], "end_turn")
+        self.udp_done()
+        joined1 = "".join(self.chunks)
+        self.assertTrue(joined1.startswith("[CQ:reply,id=103]"), joined1)
+        self.assertIn("这话你自己信吗喵", joined1)
+
+        # 2) Model explicitly picks [[QQ:reply msg_id=101]] -> wrapper honors #101 instead of overwriting with #104
+        msgs.append(_gmsg(104, 20000001, "甲", "哈基米评一下上面那个 TRIGGER_EXPLICIT_REPLY", now + 2))
+        self.set_messages(msgs)
+        self.chunks.clear()
+        self.assertEqual(self.prompt(20000001, "甲", "哈基米评一下上面那个 TRIGGER_EXPLICIT_REPLY")["result"]["stopReason"], "end_turn")
+        self.udp_done()
+        joined2 = "".join(self.chunks)
+        self.assertTrue(joined2.startswith("[CQ:reply,id=101]"), joined2)
+        self.assertNotIn("[CQ:reply,id=104]", joined2)
+        self.assertIn("早说过不行喵", joined2)
+
+        # 3) Negative signed-int32 NapCat message_id (-1504511739) auto-quotes cleanly
+        msgs.append(_gmsg(-1504511739, 20000001, "甲", "哈基米 负数ID能引吗 TRIGGER_PLAIN_REPLY", now + 4))
+        self.set_messages(msgs)
+        self.chunks.clear()
+        self.assertEqual(self.prompt(20000001, "甲", "哈基米 负数ID能引吗 TRIGGER_PLAIN_REPLY")["result"]["stopReason"], "end_turn")
+        self.udp_done()
+        joined3 = "".join(self.chunks)
+        self.assertTrue(joined3.startswith("[CQ:reply,id=-1504511739]"), joined3)
+
+        # 4) Explicit negative [[QQ:reply msg_id=-1504511739]] honored
+        msgs.append(_gmsg(200, 20000001, "甲", "哈基米 再评上面那条 TRIGGER_NEG_EXPLICIT", now + 5))
+        self.set_messages(msgs)
+        self.chunks.clear()
+        self.assertEqual(self.prompt(20000001, "甲", "哈基米 再评上面那条 TRIGGER_NEG_EXPLICIT")["result"]["stopReason"], "end_turn")
+        self.udp_done()
+        joined4 = "".join(self.chunks)
+        self.assertTrue(joined4.startswith("[CQ:reply,id=-1504511739]"), joined4)
+        self.assertIn("确实离谱喵", joined4)
+
+        # 5) Rapid double-send from same user (#201 then #202): prompt for #201 must pick #201 over #202
+        msgs.append(_gmsg(201, 20000001, "甲", "哈基米 帮我看下这个配置 TRIGGER_PLAIN_REPLY", now + 6))
+        msgs.append(_gmsg(202, 20000001, "甲", "算了", now + 7))
+        self.set_messages(msgs)
+        self.chunks.clear()
+        self.assertEqual(self.prompt(20000001, "甲", "哈基米 帮我看下这个配置 TRIGGER_PLAIN_REPLY")["result"]["stopReason"], "end_turn")
+        self.udp_done()
+        t5, _ = self.last_prompt()
+        self.assertIn("本条消息ID #201", t5)
+        self.assertNotIn("本条消息ID #202", t5)
+        self.assertTrue("".join(self.chunks).startswith("[CQ:reply,id=201]"))
+
+        # 6) Disabling reply_quote in perms.json suppresses [[QQ:reply hints from [回复风格] and mode prompt
+        with open(os.path.join(self.tmp, "perms.json"), "w", encoding="utf-8") as pf:
+            json.dump({"version": 1, "global": {"reply_quote": {"enabled": False}}}, pf)
+        # Wait past bot_permissions.load_policy()'s 0.8s stat throttle
+        time.sleep(0.9)
+        # Send /compact to reset static rule dedup so [回复风格] is re-injected under new policy
+        self.rpc("session/prompt", {"sessionId": "sess-1", "prompt": [{"type": "text", "text": "/compact"}]})
+        msgs.append(_gmsg(203, 20000001, "甲", "哈基米 关闭引用测试 TRIGGER_PLAIN_REPLY", now + 9))
+        self.set_messages(msgs)
+        self.chunks.clear()
+        self.assertEqual(self.prompt(20000001, "甲", "哈基米 关闭引用测试 TRIGGER_PLAIN_REPLY")["result"]["stopReason"], "end_turn")
+        self.udp_done()
+        t6, _ = self.last_prompt()
+        self.assertNotIn("[[QQ:reply", t6)
+        self.assertFalse("".join(self.chunks).startswith("[CQ:reply"))
 
 
 if __name__ == "__main__":

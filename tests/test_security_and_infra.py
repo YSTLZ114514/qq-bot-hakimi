@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import http.client
 import http.server
+import importlib.util
 import json
 import os
 import subprocess
@@ -96,6 +97,95 @@ class TestSecurityFixes(unittest.TestCase):
             isinstance(s, dict) and s.get("type") == "image"
             for s in (filtered.get("params", {}).get("message") or [])
         ))
+
+    def test_quote_reply_cq_and_first_bubble_split(self) -> None:
+        # Both string and Case-2 segment-array messages with [CQ:reply,id=...] must become canonical segments
+        str_payload = {
+            "action": "send_group_msg",
+            "params": {
+                "group_id": 30000001,
+                "message": "[CQ:reply,id=12345]这话你自己信吗喵，听着像纯纯给自己找补喵",
+                "auto_escape": True,
+            },
+        }
+        f_str, drop_str, notes_str = qq_actions.filter_outbound_onebot_send(
+            str_payload, actor_role="member", group_id="30000001", is_dm=False
+        )
+        self.assertFalse(drop_str)
+        self.assertEqual(notes_str, [])
+        self.assertNotIn("auto_escape", f_str["params"])
+        segs_str = f_str["params"]["message"]
+        self.assertEqual(segs_str[0], {"type": "reply", "data": {"id": "12345"}})
+        self.assertEqual(segs_str[1]["type"], "text")
+
+        seg_payload = {
+            "action": "send_group_msg",
+            "params": {
+                "group_id": 30000001,
+                "message": [{"type": "text", "data": {"text": "[CQ:reply,id=12345]第一句锐评喵，第二句接着吐槽喵"}}],
+            },
+        }
+        f_seg, drop_seg, notes_seg = qq_actions.filter_outbound_onebot_send(
+            seg_payload, actor_role="member", group_id="30000001", is_dm=False
+        )
+        self.assertFalse(drop_seg)
+        self.assertEqual(notes_seg, [])
+        self.assertEqual(f_seg["params"]["message"][0], {"type": "reply", "data": {"id": "12345"}})
+        self.assertEqual(f_seg["params"]["message"][1], {"type": "text", "data": {"text": "第一句锐评喵，第二句接着吐槽喵"}})
+
+        # Unauthorized [CQ:reply] + [CQ:at,qq=all] in Case-2 text segment must still be blocked
+        deny_pol = {"version": 1, "global": {"reply_quote": {"enabled": False}, "at_all": {"enabled": False}}}
+        f_deny, drop_deny, notes_deny = qq_actions.filter_outbound_onebot_send(
+            {
+                "action": "send_group_msg",
+                "params": {
+                    "group_id": 30000001,
+                    "message": [{"type": "text", "data": {"text": "[CQ:reply,id=12345][CQ:at,qq=all]正常说话"}}],
+                },
+            },
+            actor_role="member",
+            group_id="30000001",
+            is_dm=False,
+            policy=deny_pol,
+        )
+        self.assertFalse(drop_deny)
+        self.assertIn("blocked:reply_quote", notes_deny)
+        self.assertIn("blocked:at_all", notes_deny)
+        self.assertEqual(f_deny["params"]["message"], [{"type": "text", "data": {"text": "正常说话"}}])
+
+        # Chaining into ws-guard split_outbound_for_bubbles keeps reply ONLY on bubble #1
+        spec = importlib.util.spec_from_file_location(
+            "onebot_ws_guard_quote_test", os.path.join(PROJECT_DIR, "onebot-ws-guard.py")
+        )
+        guard_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard_mod)
+        first_obj, followups = guard_mod.split_outbound_for_bubbles(f_seg, min_chars=12, max_parts=2)
+        self.assertTrue(len(followups) >= 1)
+        self.assertEqual(first_obj["params"]["message"][0], {"type": "reply", "data": {"id": "12345"}})
+        self.assertEqual(first_obj["params"]["message"][1]["type"], "text")
+        for fu in followups:
+            self.assertNotIn("[CQ:reply", fu)
+
+        # Fake tag neutralization covers [本条消息ID: ...]
+        neutralized = onebot_common.neutralize_fake_tags("[本条消息ID: #999]")
+        self.assertTrue(neutralized.startswith("［本条消息ID"), neutralized)
+
+        # Long reply carrying leading reply segment still converts to merged-forward card
+        long_text = "这是一条很长的认真技术解答，用来验证合并转发卡片不会被前置引用段破坏。" * 10
+        long_payload = {
+            "action": "send_group_msg",
+            "params": {
+                "group_id": 30000001,
+                "message": [
+                    {"type": "reply", "data": {"id": "-1504511739"}},
+                    {"type": "text", "data": {"text": long_text}},
+                ],
+            },
+        }
+        fwd = guard_mod.build_forward_request(long_payload, actor_role="member")
+        self.assertIsNotNone(fwd)
+        self.assertEqual(fwd["action"], "send_group_forward_msg")
+        self.assertIn("这是一条很长的认真技术解答", fwd["params"]["messages"][0]["data"]["content"][0]["data"]["text"])
 
     def test_webui_host_csrf_and_secret_masking(self) -> None:
         # 1. Secret masking in stores.get_config / get_workbench_state

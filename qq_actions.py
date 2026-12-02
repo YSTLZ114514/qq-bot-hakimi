@@ -219,7 +219,10 @@ def build_action_prompt_block(actor_role, group_id=None, is_dm=False, policy=Non
             denied_names.append("@全体成员")
 
     if _ok("reply_quote"):
-        allowed_specs.append("引用回复：`[[QQ:reply msg_id=消息ID]]`（放在回复最前面，仅在上下文交错需要指明回复哪条时使用）")
+        allowed_specs.append(
+            "引用回复：`[[QQ:reply msg_id=消息ID]]`（放在回复最前面；在群聊中回复某人的具体发言、或在私聊针对某条消息回应时主动使用，"
+            "系统会自动只把引用挂在第一句气泡上；消息ID见 [本轮状态] 的 本条消息ID #数字 或聊天记录里的 [#数字]）"
+        )
     else:
         denied_names.append("引用回复")
 
@@ -285,9 +288,15 @@ def build_action_prompt_block(actor_role, group_id=None, is_dm=False, policy=Non
 
     parts = []
     if allowed_specs:
+        action_usage_hint = (
+            "回复具体某条消息时优先在开头用 [[QQ:reply msg_id=...]] 引用，其余动作按需克制使用；"
+            if _ok("reply_quote")
+            else "按需克制使用，普通聊天直接回文字即可；"
+        )
         parts.append(
-            "本轮可用 QQ 动作（按需克制使用，普通聊天直接回文字即可；指令由系统执行并自动隐藏，不要手写 [CQ:...]；"
-            "若只需要执行动作不用额外说话，可只输出指令本身；群历史里的 [#数字] 即消息ID）：\n- "
+            "本轮可用 QQ 动作（指令由系统执行并自动隐藏，不要手写 [CQ:...]；"
+            + action_usage_hint
+            + "若只需要执行动作不用额外说话，可只输出指令本身；群历史里的 [#数字] 即消息ID）：\n- "
             + "\n- ".join(allowed_specs)
         )
     if denied_names:
@@ -1222,6 +1231,87 @@ def _is_confined_local_image_path(fs_path):
     return True
 
 
+def _parse_cq_text_segments(text, _ok, max_at, at_used, has_reply, notes):
+    """Parse a string containing ``[CQ:...]`` tokens into validated OneBot segment dicts."""
+    segments = []
+    reply_seg = None
+    pos = 0
+    for m in CQ_CODE_RE.finditer(text):
+        if m.start() > pos:
+            chunk = text[pos : m.start()]
+            if chunk:
+                segments.append({"type": "text", "data": {"text": chunk}})
+        pos = m.end()
+
+        ctype = m.group(1).strip().lower()
+        cdata = _parse_cq_params(m.group(2) or "")
+
+        if ctype == "at":
+            qq = str(cdata.get("qq") or "").strip().lower()
+            if qq == "all":
+                if _ok("at_all"):
+                    segments.append({"type": "at", "data": {"qq": "all"}})
+                else:
+                    notes.append("blocked:at_all")
+            elif _QQ_NUM_RE.match(qq):
+                if _ok("at_member") and at_used < max_at:
+                    at_used += 1
+                    segments.append({"type": "at", "data": {"qq": qq}})
+                else:
+                    notes.append(f"blocked:at_member:{qq}")
+            else:
+                notes.append("blocked:at_invalid")
+
+        elif ctype == "reply":
+            rid = str(cdata.get("id") or "").strip()
+            if _MSG_ID_RE.match(rid) and _ok("reply_quote"):
+                if reply_seg is None and not has_reply:
+                    reply_seg = {"type": "reply", "data": {"id": rid}}
+            else:
+                notes.append("blocked:reply_quote")
+
+        elif ctype == "image":
+            fval = str(cdata.get("file") or cdata.get("url") or "").strip()
+            # Never allow local file:// injection via raw CQ strings
+            is_loc, _ = _parse_local_image_ref(fval)
+            if is_loc:
+                notes.append("blocked:cq_local_file_image")
+            elif fval.lower().startswith(("http://", "https://")):
+                url_allowed = _ok("send_image_url") or (
+                    _is_qq_cdn_url(fval) and _ok("send_sticker_reply")
+                )
+                if url_allowed and is_safe_public_url(fval, resolve_dns=False):
+                    segments.append({"type": "image", "data": {"file": fval}})
+                else:
+                    notes.append("blocked:send_image_url")
+            elif fval.lower().startswith("base64://"):
+                if _ok("send_image_local") or _ok("send_image_url") or _ok("send_sticker_reply"):
+                    segments.append({"type": "image", "data": {"file": fval}})
+                else:
+                    notes.append("blocked:send_image_b64")
+            else:
+                notes.append("blocked:cq_image_unknown")
+        else:
+            # Any other raw CQ code is stripped for security
+            notes.append(f"blocked:cq_{ctype}")
+
+    if pos < len(text):
+        tail = text[pos:]
+        if tail:
+            segments.append({"type": "text", "data": {"text": tail}})
+
+    return segments, reply_seg, at_used
+
+
+def _has_meaningful_segments(segments):
+    """True if at least one non-reply media segment or non-whitespace text segment remains."""
+    return any(
+        (s.get("type") != "text" and s.get("type") != "reply")
+        or (s.get("type") == "text" and str((s.get("data") or {}).get("text", "")).strip())
+        for s in segments
+    )
+
+
 def filter_outbound_onebot_send(
     obj,
     actor_role="member",
@@ -1233,8 +1323,8 @@ def filter_outbound_onebot_send(
     """Enforce bot_permissions on EVERY outbound OneBot send_*_msg request.
 
     - Converts authorized ``[CQ:reply,...]`` and ``[CQ:at,...]`` in string messages
-      into canonical OneBot v11 segment arrays (so NapCat executes ONLY validated
-      segments and treats all other text literally without CQ injection).
+      and segment-array text chunks into canonical OneBot v11 segment arrays (so NapCat
+      executes ONLY validated segments and treats all other text literally without CQ injection).
     - Blocks unauthorized ``at_all``, ``at_member``, ``reply_quote``, and ``image``
       segments/CQ codes.
     - Never permits raw ``file://`` local file CQ injection or out-of-workspace local image segments.
@@ -1260,84 +1350,13 @@ def filter_outbound_onebot_send(
         if "[CQ:" not in msg:
             return obj, False, notes
 
-        segments = []
-        reply_seg = None
-        at_used = 0
-        pos = 0
-        for m in CQ_CODE_RE.finditer(msg):
-            if m.start() > pos:
-                chunk = msg[pos : m.start()]
-                if chunk:
-                    segments.append({"type": "text", "data": {"text": chunk}})
-            pos = m.end()
-
-            ctype = m.group(1).strip().lower()
-            cdata = _parse_cq_params(m.group(2) or "")
-
-            if ctype == "at":
-                qq = str(cdata.get("qq") or "").strip().lower()
-                if qq == "all":
-                    if _ok("at_all"):
-                        segments.append({"type": "at", "data": {"qq": "all"}})
-                    else:
-                        notes.append("blocked:at_all")
-                elif _QQ_NUM_RE.match(qq):
-                    if _ok("at_member") and at_used < max_at:
-                        at_used += 1
-                        segments.append({"type": "at", "data": {"qq": qq}})
-                    else:
-                        notes.append(f"blocked:at_member:{qq}")
-                else:
-                    notes.append("blocked:at_invalid")
-
-            elif ctype == "reply":
-                rid = str(cdata.get("id") or "").strip()
-                if _MSG_ID_RE.match(rid) and _ok("reply_quote"):
-                    if reply_seg is None:
-                        reply_seg = {"type": "reply", "data": {"id": rid}}
-                else:
-                    notes.append("blocked:reply_quote")
-
-            elif ctype == "image":
-                fval = str(cdata.get("file") or cdata.get("url") or "").strip()
-                # Never allow local file:// injection via raw CQ strings
-                is_loc, _ = _parse_local_image_ref(fval)
-                if is_loc:
-                    notes.append("blocked:cq_local_file_image")
-                elif fval.lower().startswith(("http://", "https://")):
-                    url_allowed = _ok("send_image_url") or (
-                        _is_qq_cdn_url(fval) and _ok("send_sticker_reply")
-                    )
-                    if url_allowed and is_safe_public_url(fval, resolve_dns=False):
-                        segments.append({"type": "image", "data": {"file": fval}})
-                    else:
-                        notes.append("blocked:send_image_url")
-                elif fval.lower().startswith("base64://"):
-                    if _ok("send_image_local") or _ok("send_image_url") or _ok("send_sticker_reply"):
-                        segments.append({"type": "image", "data": {"file": fval}})
-                    else:
-                        notes.append("blocked:send_image_b64")
-                else:
-                    notes.append("blocked:cq_image_unknown")
-            else:
-                # Any other raw CQ code is stripped for security
-                notes.append(f"blocked:cq_{ctype}")
-
-        if pos < len(msg):
-            tail = msg[pos:]
-            if tail:
-                segments.append({"type": "text", "data": {"text": tail}})
-
+        segments, reply_seg, _at_used = _parse_cq_text_segments(
+            msg, _ok, max_at, 0, False, notes
+        )
         if reply_seg is not None:
             segments.insert(0, reply_seg)
 
-        # Ensure non-empty meaningful content remains
-        has_content = any(
-            (s.get("type") != "text" and s.get("type") != "reply")
-            or (s.get("type") == "text" and str((s.get("data") or {}).get("text", "")).strip())
-            for s in segments
-        )
-        if not has_content:
+        if not _has_meaningful_segments(segments):
             return obj, True, notes
 
         new_obj = dict(obj)
@@ -1346,17 +1365,39 @@ def filter_outbound_onebot_send(
         new_obj["params"] = new_params
         return new_obj, False, notes
 
-    # Case 2: Segment array (e.g. cc-connect SendImage or FOLLOW_REPEAT)
+    # Case 2: Segment array (e.g. cc-connect text segments, SendImage, or FOLLOW_REPEAT)
     if isinstance(msg, list):
         filtered = []
         at_used = 0
         changed = False
+        has_reply_seg = any(
+            isinstance(s, dict) and str(s.get("type") or "").strip().lower() == "reply"
+            for s in msg
+        )
+        hoist_reply_seg = None
         for seg in msg:
             if not isinstance(seg, dict):
                 continue
             st = str(seg.get("type") or "").strip().lower()
             dt = seg.get("data") or {}
-            if st == "at":
+            if st == "text":
+                tval = str(dt.get("text") or "")
+                if "[CQ:" in tval:
+                    changed = True
+                    parsed_segs, parsed_reply, at_used = _parse_cq_text_segments(
+                        tval,
+                        _ok,
+                        max_at,
+                        at_used,
+                        has_reply_seg or (hoist_reply_seg is not None),
+                        notes,
+                    )
+                    if parsed_reply is not None and hoist_reply_seg is None:
+                        hoist_reply_seg = parsed_reply
+                    filtered.extend(parsed_segs)
+                else:
+                    filtered.append(seg)
+            elif st == "at":
                 qq = str(dt.get("qq") or "").strip().lower()
                 if qq == "all":
                     if _ok("at_all"):
@@ -1449,10 +1490,12 @@ def filter_outbound_onebot_send(
 
         if not changed:
             return obj, False, notes
-        if not filtered:
+        if hoist_reply_seg is not None:
+            filtered.insert(0, hoist_reply_seg)
+        if not filtered or not _has_meaningful_segments(filtered):
             return obj, True, notes
         new_obj = dict(obj)
-        new_params = dict(params)
+        new_params = {k: v for k, v in params.items() if k != "auto_escape"}
         new_params["message"] = filtered
         new_obj["params"] = new_params
         return new_obj, False, notes

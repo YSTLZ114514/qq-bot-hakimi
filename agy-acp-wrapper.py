@@ -254,6 +254,13 @@ SESSION_CWD = WORK_DIR if PRIVILEGED_SESSION else CHAT_SANDBOX_DIR
 # Has no effect on any other session.
 ADMIN_DM_TURBO = onebot_common.env_bool("ADMIN_DM_TURBO", True)
 
+# Auto-prepend a QQ quote-reply to the addressed group message when reply_quote is allowed
+# and the model omitted an explicit [[QQ:reply ...]] directive.
+AUTO_REPLY_QUOTE_DIRECT = onebot_common.env_bool("AUTO_REPLY_QUOTE_DIRECT", True)
+_LEADING_REPLY_CQ_RE = re.compile(r"^\[CQ:reply,[^\]]*\]\s*")
+FORWARD_MIN_CHARS = int(os.environ.get("FORWARD_MIN_CHARS", "300") or 300)
+FORWARD_MIN_LINES = int(os.environ.get("FORWARD_MIN_LINES", "12") or 12)
+
 # Short reply sent when a turn is cancelled for trying to use a local tool
 BLOCKED_TOOL_REPLY = os.environ.get("BLOCKED_TOOL_REPLY", "这个不行").strip() or "这个不行"
 # Upstream (Antigravity / Gemini) error or safety-block text that sometimes comes
@@ -1025,16 +1032,34 @@ def _talkativeness_multipliers(level: int) -> tuple[bool, float, float, float]:
     return True, gap_mult, quota_mult, conv_win_mult
 
 
+def _extract_plain_for_match(raw_message):
+    """Extract normalized text from an OneBot message for double-send matching."""
+    parts = []
+    if isinstance(raw_message, list):
+        for seg in raw_message:
+            if isinstance(seg, dict) and seg.get("type") == "text":
+                parts.append(str((seg.get("data") or {}).get("text") or ""))
+    elif isinstance(raw_message, str):
+        parts.append(re.sub(r"\[CQ:[^\]]+\]", "", raw_message))
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
 def inspect_latest_sender_message(
-    messages, sender_id, msg_index, messages_by_id=None, member_map=None, group_id_str=""
+    messages,
+    sender_id,
+    msg_index,
+    messages_by_id=None,
+    member_map=None,
+    group_id_str="",
+    expected_body="",
 ):
-    """Inspect the latest OneBot message from sender_id to detect mentions/replies/images."""
+    """Inspect the matching (or latest) recent OneBot message from sender_id."""
     meta = _empty_group_meta()
     if not messages or not sender_id:
         return meta
 
     now = time.time()
-    target_idx = None
+    candidates = []
     start_idx = max(0, len(messages) - 8)
     for idx in range(len(messages) - 1, start_idx - 1, -1):
         m = messages[idx]
@@ -1042,10 +1067,34 @@ def inspect_latest_sender_message(
             ts = m.get("time")
             if isinstance(ts, (int, float)) and ts > 0 and abs(now - ts) > 60:
                 continue
-            target_idx = idx
-            break
-    if target_idx is None:
+            candidates.append(idx)
+    if not candidates:
         return meta
+
+    target_idx = candidates[0]
+    exp_raw = re.sub(r"\s+", " ", str(expected_body or "")).strip()
+    exp_stripped = re.sub(r"^(?:@\S+\s*)+", "", exp_raw).strip()
+    if len(candidates) > 1 and exp_raw:
+        matched_idx = None
+        # Pass 1: exact text match (either with or without leading @mention)
+        for idx in candidates:
+            cand_txt = _extract_plain_for_match(messages[idx].get("message"))
+            if cand_txt and (cand_txt == exp_raw or (exp_stripped and cand_txt == exp_stripped)):
+                matched_idx = idx
+                break
+        # Pass 2: non-empty containment (e.g. cc-connect dropped/kept leading @bot)
+        if matched_idx is None:
+            for idx in candidates:
+                cand_txt = _extract_plain_for_match(messages[idx].get("message"))
+                if len(cand_txt) >= 2 and (
+                    cand_txt in exp_raw
+                    or (exp_stripped and exp_stripped in cand_txt)
+                    or exp_raw in cand_txt
+                ):
+                    matched_idx = idx
+                    break
+        if matched_idx is not None:
+            target_idx = matched_idx
 
     target = messages[target_idx]
     meta["current_mid"] = str(target.get("message_id", "") or "")
@@ -1162,20 +1211,20 @@ def inspect_latest_sender_message(
     return meta
 
 
-def build_dm_recent_ids_block(sender_id_str, rich_context=False):
+def build_dm_recent_ids_block(sender_id_str, rich_context=False, return_meta=False):
     """Recent DM history block: compact IDs normally, richer verbatim context when
     the DM session is fresh or recently compressed."""
     try:
         uid = int(sender_id_str)
     except ValueError:
-        return ""
+        return ("", "") if return_meta else ""
     fetch_count = 16 if rich_context else 8
     data = napcat_post("get_friend_msg_history", {"user_id": uid, "count": fetch_count}, timeout=1.5)
     if not isinstance(data, dict):
-        return ""
+        return ("", "") if return_meta else ""
     messages = data.get("messages")
     if not isinstance(messages, list) or not messages:
-        return ""
+        return ("", "") if return_meta else ""
 
     chat_history.record_napcat_messages_async(
         messages,
@@ -1183,6 +1232,18 @@ def build_dm_recent_ids_block(sender_id_str, rich_context=False):
         dm_user_id=sender_id_str,
         bot_qq_id=BOT_QQ_ID,
     )
+
+    now = time.time()
+    latest_sender_mid = ""
+    for m in reversed(messages[-8:]):
+        muid = str(m.get("user_id", "")).strip()
+        if muid == sender_id_str:
+            ts = m.get("time")
+            if isinstance(ts, (int, float)) and ts > 0 and abs(now - ts) > 90:
+                continue
+            latest_sender_mid = str(m.get("message_id", "") or "").strip()
+            if latest_sender_mid:
+                break
 
     local_key = f"dm:{sender_id_str}"
     msg_index = {}
@@ -1214,13 +1275,15 @@ def build_dm_recent_ids_block(sender_id_str, rich_context=False):
         else:
             lines.append(neutralize_fake_tags(f"- [#{mid}] {who}: {snippet}"))
     if not lines:
-        return ""
+        return ("", latest_sender_mid) if return_meta else ""
     if rich_context:
-        return "[近期私聊消息记录 — 按时间先后排列]\n" + "\n".join(lines)
-    return "[近期私聊消息ID]\n" + "\n".join(lines)
+        block = "[近期私聊消息记录 — 按时间先后排列]\n" + "\n".join(lines)
+    else:
+        block = "[近期私聊消息ID]\n" + "\n".join(lines)
+    return (block, latest_sender_mid) if return_meta else block
 
 
-def build_group_context_block(group_id_str, sender_id="", include_msg_ids=False):
+def build_group_context_block(group_id_str, sender_id="", include_msg_ids=False, expected_body=""):
     meta = _empty_group_meta()
     try:
         group_id = int(group_id_str)
@@ -1348,6 +1411,7 @@ def build_group_context_block(group_id_str, sender_id="", include_msg_ids=False)
         messages_by_id=messages_by_id,
         member_map=member_map,
         group_id_str=group_id_str,
+        expected_body=expected_body,
     )
     meta["recent_peers"] = recent_peers_rev
     meta["recent_lines"] = list(lines)
@@ -2367,7 +2431,10 @@ def main():
         meta = _empty_group_meta()
         if is_qq_group:
             ctx_block, meta = build_group_context_block(
-                chat_id, sender_id=sender_id, include_msg_ids=include_msg_ids
+                chat_id,
+                sender_id=sender_id,
+                include_msg_ids=include_msg_ids,
+                expected_body="" if is_deferred_batch else clean_body,
             )
 
         combined_body = clean_body + " " + meta.get("raw_text", "")
@@ -2653,6 +2720,16 @@ def main():
                 policy=perm_policy,
             )
         )
+        allow_reply_quote = bool(
+            bot_plugins.is_enabled("qq_actions")
+            and bot_permissions.is_allowed(
+                "reply_quote",
+                actor_role=actor_role,
+                group_id=chat_id if is_qq_group else None,
+                is_dm=not is_qq_group,
+                policy=perm_policy,
+            )
+        )
 
         # Prompt sections as (key, text). key None = sent every turn; a key marks a
         # rule block the stateful ACP session keeps in context: in lean mode it is
@@ -2861,8 +2938,18 @@ def main():
         style_on = bot_plugins.is_enabled("style_hygiene")
         if not is_task and style_on:
             if bot_plugins.get_setting("style_hygiene", "inject_style_reminder", True):
+                quote_style_hint = (
+                    "群聊回复具体某个人那句话时，最开头优先带上 `[[QQ:reply msg_id=消息ID]]` 引用对方（ID 见本条消息ID #数字 或聊天记录 [#数字]，系统会自动只挂在第一句气泡上）；"
+                    if allow_reply_quote
+                    else ""
+                )
                 add_section(
-                    "[回复风格: 保持 GEMINI.md 中的 Dekozako（哈基米猫娘 / Gemini 血脉）人设。全程第一人称（自称 Dekozako 或我，不用“她”）；性格自然随性、轻度傲娇、嘴硬心软，像熟人在 QQ 里随口打字聊天一样，不刻意大呼小叫、不演戏；**绝对禁止使用中文句号「。」**，句末要么不加标点，要么用感叹号、问号、波浪号或省略号；**普通闲聊严格控制在 25 字以内、最多 2 行**（能 1 句说完绝不啰嗦凑 2 行，别话痨），一般整条回复只在句尾自然带 1 个“喵”（不连打“喵喵喵”，绝不写“喵。”）；不用任何 Unicode emoji 和 Markdown 格式；不写括号动作/旁白；严禁“你说得对，我认”“不是…是…”“这不叫…这叫…”等 AI 味句式；自然随口接话，不端着说教]",
+                    "[回复风格: 保持 GEMINI.md 中的 Dekozako（哈基米猫娘 / Gemini 血脉）人设。全程第一人称（自称 Dekozako 或我，不用“她”）；"
+                    "性格轻度傲娇、毒舌爱锐评、立场鲜明、嘴硬心软，像混熟了的毒舌损友一样当面 1 对 1 接茬、吐槽、抛爆论，绝不做高高在上的旁观总结、不端水、不各打五十大板；"
+                    + quote_style_hint
+                    + "**绝对禁止使用中文句号「。」**，句末要么不加标点，要么用感叹号、问号、波浪号或省略号；"
+                    "**普通闲聊严格控制在 10～35 字以内、最多 2 行**（能 1 句一针见血说完绝不啰嗦），一般整条回复只在句尾自然带 1 个“喵”（不连打“喵喵喵”，绝不写“喵。”）；"
+                    "不用任何 Unicode emoji 和 Markdown 格式；不写括号动作/旁白；严禁“你说得对，我认”“不是…是…”“这不叫…这叫…”“综上所述”等 AI 味句式]",
                     "style",
                 )
             if bot_plugins.get_setting("style_hygiene", "inject_motif_guard", True):
@@ -2881,6 +2968,15 @@ def main():
         if is_qq_group:
             talk_lv = _get_live_talkativeness()
             mode_tag, mode_body = "", ""
+            q_pick_one = "（开头用 `[[QQ:reply msg_id=消息ID]]` 引用那一条）" if allow_reply_quote else ""
+            q_opt_parens = "（可在开头用 `[[QQ:reply msg_id=消息ID]]` 引用）" if allow_reply_quote else ""
+            q_pref_parens = "（优先开头 `[[QQ:reply msg_id=消息ID]]` 引用，不做总结发言）" if allow_reply_quote else "（不做总结发言）"
+            q_pref_clause = "（优先开头加 `[[QQ:reply msg_id=消息ID]]` 引用，别搞大总结）" if allow_reply_quote else "（别搞大总结）"
+            q_line_lead = "（开头加 `[[QQ:reply msg_id=消息ID]]` 引用那条，不做总结发言）" if allow_reply_quote else "（不做总结发言）"
+            q_line_active = "（开头带上 `[[QQ:reply msg_id=消息ID]]` 引用那条消息，别端着总结）" if allow_reply_quote else "（别端着总结）"
+            q_admin_cmd = "（开头加 `[[QQ:reply msg_id=消息ID]]` 引用）" if allow_reply_quote else ""
+            q_use_cmd = "用 `[[QQ:reply msg_id=消息ID]]` " if allow_reply_quote else ""
+            q_pick_cmd = "`[[QQ:reply msg_id=消息ID]]` " if allow_reply_quote else ""
             if is_deferred_batch:
                 mode_tag = "群聊触发状态"
                 _batch_has_admin = bool(
@@ -2890,7 +2986,8 @@ def main():
                 )
                 mode_body = (
                     "刚才因群聊频率限制，系统把限流期间的群消息攒到一起现在统一发给你。"
-                    "请快速扫一遍这一批消息，自行把握有没有值得回复的内容：有想回的挑重点简短回一句即可（不需要逐条回答）；"
+                    f"请快速扫一遍后**只挑其中具体某一条消息 1 对 1 接茬或锐评**{q_pick_one}，"
+                    "**严禁把多个人的发言打包概括成总结陈词**；"
                     + (
                         "【强规则·主人发言必回】这批消息中包含主人（管理员）的发言，已开启「管理员每次发言必回」，请务必自然回应主人，严禁输出 NO_REPLY！"
                         if _batch_has_admin
@@ -2901,22 +2998,22 @@ def main():
                 mode_tag = "群聊触发状态"
                 mode_body = (
                     "【强规则·主人发言必回】当前是主人（管理员）在群里发言，且已开启「群聊中主人发言必回」选项。"
-                    "无论主人有没有 @你、有没有叫你、说得长短或发的是表情/图片，你本轮都**必须自然、简短地给出回应，严禁输出 NO_REPLY 或保持沉默**！"
+                    f"无论主人有没有 @你、有没有叫你、说得长短或发的是表情/图片，你本轮都**必须直接 1 对 1 自然接主人这句话{q_opt_parens}，严禁做旁观总结、严禁输出 NO_REPLY**！"
                 )
             elif directly_addressed:
                 mode_tag = "群聊触发状态"
                 if is_admin:
-                    mode_body = "主人在群里 @了你 / 回复了你 / 叫了你的名字。一般自然回应一句即可；但如果只是随口提及、无意义刷屏或你此刻不想接话，也可以只输出 NO_REPLY。"
+                    mode_body = f"主人在群里 @了你 / 回复了你 / 叫了你的名字。直接 1 对 1 顺着主人这句接茬或吐槽{q_pref_parens}；但如果只是随口提及、无意义刷屏或你此刻不想接话，也可以只输出 NO_REPLY。"
                 else:
                     if talk_lv <= 25:
                         addr_desire = "（当前发言欲望偏低/高冷：无聊、敷衍或不想搭理的 @ 直接输出 NO_REPLY）"
                     elif talk_lv >= 75:
-                        addr_desire = "（当前发言欲望较高/热情：除非恶意骚扰或刷屏，尽量友好有趣地简短回应）"
+                        addr_desire = "（当前发言欲望较高/热情：除非恶意骚扰或刷屏，尽量 1 对 1 锐评或有趣吐槽回应）"
                     else:
                         addr_desire = ""
                     mode_body = (
                         f"当前群友 @了你 / 回复了你 / 叫了你的名字{addr_desire}。注意：**即使被 @ 也绝不是必须回复**，你有完全自主权决定回不回。"
-                        "只有真正有意思、认真提问、或你想搭理对方时才简短回复；"
+                        f"决定回复时直接 1 对 1 针对对方这一句顶嘴、反问或毒舌锐评{q_pref_clause}；"
                         "如果觉得无聊、敷衍、刷屏 @、反复骚扰、嘴臭挑衅、单纯艾特着玩、或你纯粹不想理这个人，就直接严格只输出 NO_REPLY（不想再看到此人可输出 [[IGNORE:对方QQ号 mins=60 reason=\"原因\"]]，同样不会打扰群聊）。"
                     )
             elif repeat_offer:
@@ -2936,29 +3033,29 @@ def main():
                     add_section(f"[群聊复读: {repeat_fact}。{repeat_rule}]")
             elif soft_calling:
                 mode_tag = "群聊监听状态"
-                mode_body = "对方提到了猫系相关词但没 @你。结合近期群聊上下文判断：像是在喊你、说你，就得体地回一句；明显在聊真猫或在跟别人说话，就严格只输出 NO_REPLY。"
+                mode_body = f"对方提到了猫系相关词但没 @你。结合近期群聊上下文判断：像是在喊你、说你，就 1 对 1 当面回对方一句{q_opt_parens}；明显在聊真猫或在跟别人说话，就严格只输出 NO_REPLY。"
             elif in_recent_convo:
                 mode_tag = "群聊监听状态"
                 if admin_active_in_group or talk_lv >= 70:
-                    mode_body = "你刚才在这个群里说过话，当前发言欲望较高。有人接你的话、接梗或顺着话题聊时，积极自然地顺着接一句简短的话；话彻底说到头了或转去敏感/吵架话题再输出 NO_REPLY。"
+                    mode_body = f"你刚才在这个群里说过话，当前发言欲望较高。有人接你的话、接梗或顺着话题聊时，直接 1 对 1 顺着对方最后那句吐槽或反问{q_line_active}；话彻底说到头了或转去敏感/吵架话题再输出 NO_REPLY。"
                 elif talk_lv <= 30:
                     mode_body = "你刚才在这个群里说过话，但当前发言欲望偏低（安静克制）。除非对方明确在追问你，否则直接输出 NO_REPLY 把收尾留给别人。"
                 else:
-                    mode_body = "你刚才在这个群里说过话。群友在接你的话、接你的梗或追问你（含用表情包接），可以顺着接着聊，但不用每句都接：话说到头了、对方只是在收尾、群友自己聊别的或开始抬杠，就严格只输出 NO_REPLY，把最后一句留给别人很正常。"
+                    mode_body = f"你刚才在这个群里说过话。群友在接你的话、接你的梗或追问你（含用表情包接），可直接 1 对 1 顺着对方那句接着怼或唠{q_line_lead}，但不用每句都接：话说到头了、对方只是在收尾、群友自己聊别的或开始抬杠，就严格只输出 NO_REPLY，把最后一句留给别人很正常。"
             else:
                 mode_tag = "群聊监听状态"
                 if is_admin:
-                    mode_body = "主人正在群里发消息（虽然没 @你）。看到主人在线聊天，你心情明显更好、发言欲望比平时高很多：只要主人说的话能顺手接一句、捧个场、吐槽一下或自然互动，就冒泡回一句短的；只有实在插不上嘴的纯刷屏或转述才输出 NO_REPLY。"
+                    mode_body = f"主人正在群里发消息（虽然没 @你）。看到主人在线聊天，你心情明显更好、发言欲望比平时高很多：只要主人说的话能顺手接一句、捧个场或锐评吐槽，就 1 对 1 直接回主人这一句{q_admin_cmd}；只有实在插不上嘴的纯刷屏或转述才输出 NO_REPLY。"
                 elif talk_lv >= 85:
-                    mode_body = f"群友正在自由聊天（当前发言欲望设为 {talk_lv}/100 · 超活跃水群档）。你现在非常爱凑热闹、接话欲拉满！只要不是吵架、敏感雷区或完全无法理解的纯乱码，看到大家聊游戏、日常、玩梗、吐槽或发图，都尽量自然插一句简短有趣的吐槽或互动，不用憋着回 NO_REPLY。"
+                    mode_body = f"群友正在自由聊天（当前发言欲望设为 {talk_lv}/100 · 超活跃水群档）。你现在很爱下场当面锐评！看到大家聊游戏、日常、玩梗或离谱言论，盯准其中具体某一条{q_use_cmd}1 对 1 直接接茬吐槽或抛爆论（绝不要泛泛总结大家在聊啥）；吵架或敏感雷区直接 NO_REPLY。"
                 elif talk_lv >= 65:
-                    mode_body = f"群友正在自由聊天（当前发言欲望设为 {talk_lv}/100 · 活泼爱接话档）。你今天心情不错、比较健谈：看到大家聊感兴趣的话题、游戏、日常吐槽、好玩的梗或有趣的图，只要能顺手接上话头或捧个场，就积极冒泡插一句短的；纯流水账、吵架和雷区话题输出 NO_REPLY。"
+                    mode_body = f"群友正在自由聊天（当前发言欲望设为 {talk_lv}/100 · 活泼爱接话档）。看到有槽点或感兴趣的消息，盯准具体那一条{q_use_cmd}1 对 1 直接甩出一句锐评、吐槽或暴论，不做集体总结；纯流水账、吵架和雷区话题输出 NO_REPLY。"
                 elif talk_lv <= 30:
-                    mode_body = f"这是群友的自由聊天，并未 @你（当前发言欲望设为 {talk_lv}/100 · 安静高冷档）。请保持极度克制，几乎所有闲聊都直接严格只输出 NO_REPLY；只有极其罕见地戳中核心兴趣或有人公开提问无人解答时才简短回一句。"
+                    mode_body = f"这是群友的自由聊天，并未 @你（当前发言欲望设为 {talk_lv}/100 · 安静高冷档）。请保持极度克制，几乎所有闲聊都直接严格只输出 NO_REPLY；只有极其罕见地戳中核心兴趣或离谱到忍不住吐槽时，才挑那一条{q_pick_cmd}1 对 1 甩一句短评。"
                 elif admin_active_in_group:
-                    mode_body = "虽然没 @你，但主人现在也在这个群里在线聊天，你心情比较活跃、发言欲望比平时更高。看到主人在参与的话题、能接的话头、好玩的梗、离谱发言或有趣的图，可以更积极自然地冒泡插一句短的；实在无聊、流水账或吵架雷区再输出 NO_REPLY。"
+                    mode_body = f"虽然没 @你，但主人现在也在这个群里在线聊天，你心情比较活跃、发言欲望比平时更高。看到能接的梗或离谱发言，盯准具体那一条{q_use_cmd}1 对 1 直接吐槽或接茬（不总结、不端水）；实在无聊、流水账或吵架雷区再输出 NO_REPLY。"
                 else:
-                    mode_body = "这是群友的自由聊天，并未 @你（主人当前未在本群活跃，请保持低频省流）。绝大多数普通互聊、纯晒单、流水账、吵架和雷区话题直接只输出 NO_REPLY；只有碰到特别好玩的梗、离谱发言或有人公开问问题没人答时才偶尔冒泡插一句短的。"
+                    mode_body = f"这是群友的自由聊天，并未 @你（主人当前未在本群活跃，请保持低频省流）。绝大多数普通互聊、纯晒单、流水账、吵架和雷区话题直接只输出 NO_REPLY；只有碰到特别好玩的梗或值得锐评的离谱发言时，才挑那具体一条{q_pick_cmd}1 对 1 冒泡甩一句短评，绝不做总结。"
             if mode_body:
                 add_section(
                     f"[{mode_tag}·{mode_label}: {mode_body}]" if lean else f"[{mode_tag}: {mode_body}]",
@@ -3003,15 +3100,21 @@ def main():
         add_section(safe_memory_block, "memory")
 
         # For DMs, avoid duplicating recent history when continuity_block already covers turn 1
+        dm_current_mid = ""
         if (not is_qq_group) and platform == "qq":
             has_dm_continuity = bool(safe_continuity_block)
             if has_dm_continuity:
                 if include_msg_ids:
-                    ctx_block = build_dm_recent_ids_block(sender_id, rich_context=False)
+                    ctx_block, dm_current_mid = build_dm_recent_ids_block(
+                        sender_id, rich_context=False, return_meta=True
+                    )
             elif include_msg_ids or recently_compressed or fresh_session:
-                ctx_block = build_dm_recent_ids_block(
-                    sender_id, rich_context=(recently_compressed or fresh_session)
+                ctx_block, dm_current_mid = build_dm_recent_ids_block(
+                    sender_id,
+                    rich_context=(recently_compressed or fresh_session),
+                    return_meta=True,
                 )
+        current_mid = (meta.get("current_mid") or "") if is_qq_group else dm_current_mid
 
         diet = diet_for(session_id) if session_id else None
         history_pending = None
@@ -3062,14 +3165,21 @@ def main():
                 )
         else:
             extra_sections = [t for _, t in prompt_items]
+        mid_tag = (
+            f" | 本条消息ID #{current_mid}"
+            if (include_msg_ids and current_mid and not is_deferred_batch)
+            else ""
+        )
         if lean:
             safe_name = (sender_name or sender_id).replace("[", "［").replace("]", "］")
             extra_sections.insert(
                 0,
                 f"[本轮状态: {scene} | 发言 {safe_name}({sender_id})·"
-                f"{'管理员' if is_admin else '非管理员'}{'·任务' if is_task else ''} | "
+                f"{'管理员' if is_admin else '非管理员'}{'·任务' if is_task else ''}{mid_tag} | "
                 f"动作权限按「{actor_label}」]",
             )
+        elif include_msg_ids and current_mid and not is_deferred_batch:
+            extra_sections.insert(0, f"[本条消息ID: #{current_mid}]")
         diet_pending = (
             {"history": history_pending, "static": static_pending}
             if (history_pending is not None or static_pending is not None)
@@ -3100,6 +3210,11 @@ def main():
             "sender_id": sender_id,
             "sender_name": sender_name,
             "is_group": is_qq_group,
+            "current_mid": current_mid,
+            "directly_addressed": bool(directly_addressed),
+            "admin_always_reply": bool(admin_always_reply),
+            "soft_calling": bool(soft_calling),
+            "is_deferred_batch": bool(is_deferred_batch),
             "actor_role": actor_role,
             "allow_web_search": allow_web_search,
             "allow_local_tools": allow_local_tools,
@@ -3468,6 +3583,38 @@ def main():
                                     and not turn["buffer_ambient"]
                                 ):
                                     text = "这个权限我这边没开哦"
+                                cur_mid = str(turn.get("current_mid") or "").strip()
+                                is_long_or_code = (
+                                    "```" in text
+                                    or len(text) > FORWARD_MIN_CHARS
+                                    or (text.count("\n") + 1) > FORWARD_MIN_LINES
+                                )
+                                if (
+                                    AUTO_REPLY_QUOTE_DIRECT
+                                    and text
+                                    and not NO_REPLY_ONLY_RE.match(text)
+                                    and text != repeat_chain.FOLLOW_TOKEN
+                                    and text != UPSTREAM_ERROR_REPLY
+                                    and text != BLOCKED_TOOL_REPLY
+                                    and not is_long_or_code
+                                    and "[CQ:reply," not in text
+                                    and turn.get("is_group")
+                                    and not turn.get("is_deferred_batch")
+                                    and (
+                                        turn.get("directly_addressed")
+                                        or turn.get("admin_always_reply")
+                                        or turn.get("soft_calling")
+                                    )
+                                    and bool(qq_actions._MSG_ID_RE.match(cur_mid))
+                                    and bot_plugins.is_enabled("qq_actions")
+                                    and bot_permissions.is_allowed(
+                                        "reply_quote",
+                                        actor_role=turn.get("actor_role") or "member",
+                                        group_id=turn.get("group_id") or None,
+                                        is_dm=False,
+                                    )
+                                ):
+                                    text = f"[CQ:reply,id={cur_mid}]{text}"
                         if (
                             not text
                             and not any_action_executed
@@ -3485,13 +3632,14 @@ def main():
         if not is_silent or any_action_executed:
             if not is_silent:
                 said = turn.get("repeat_offer") if text == repeat_chain.FOLLOW_TOKEN else text
+                clean_said = _LEADING_REPLY_CQ_RE.sub("", said or "").strip() or (said or "")
                 chat_k = chat_key_for(turn["is_group"], turn["group_id"], turn["sender_id"])
-                remember_bot_reply(chat_k, said)
-                if said and said != UPSTREAM_ERROR_REPLY and not turn.get("blocked"):
+                remember_bot_reply(chat_k, clean_said)
+                if clean_said and clean_said != UPSTREAM_ERROR_REPLY and not turn.get("blocked"):
                     user_memory.record_chat_message(
                         chat_key=chat_k,
                         role="assistant",
-                        text=said,
+                        text=clean_said,
                         sender_uid=BOT_QQ_ID or "bot",
                         sender_name=BOT_CALL_NAMES[0] if BOT_CALL_NAMES else "哈基米",
                         is_group=turn["is_group"],

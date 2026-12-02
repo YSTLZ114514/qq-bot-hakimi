@@ -935,11 +935,13 @@ def _cq_unescape(text: str) -> str:
     return onebot_common.unescape_cq_value(text, unescape_comma=False)
 
 
-def outbound_pure_text(params: dict):
+def outbound_pure_text(params: dict, allow_leading_reply: bool = False):
     """Text of an outbound message that is nothing but text, else None.
 
     Anything with a CQ code or a non-text segment (image, file, @, reply ...) is
-    left alone: those can't be carried into a forward card unchanged.
+    left alone: those can't be carried into a forward card unchanged, except
+    that `allow_leading_reply=True` permits dropping a leading `reply` segment
+    so long replies still pack into a merged-forward card.
     """
     msg = params.get("message")
     if isinstance(msg, str):
@@ -951,11 +953,18 @@ def outbound_pure_text(params: dict):
         return _cq_unescape(msg)
     if isinstance(msg, list) and msg:
         parts = []
+        seen_text = False
         for seg in msg:
-            if not isinstance(seg, dict) or seg.get("type") != "text":
+            if not isinstance(seg, dict):
                 return None
+            st = seg.get("type")
+            if allow_leading_reply and not seen_text and st == "reply":
+                continue
+            if st != "text":
+                return None
+            seen_text = True
             parts.append(str((seg.get("data") or {}).get("text", "")))
-        return "".join(parts)
+        return "".join(parts) if parts else None
     return None
 
 
@@ -1056,7 +1065,7 @@ def build_forward_request(obj: dict, actor_role: str = "member"):
             return None
         new_action, target = "send_private_forward_msg", {"user_id": user_id}
 
-    text = outbound_pure_text(params)
+    text = outbound_pure_text(params, allow_leading_reply=True)
     if text is None or not is_long_text(text):
         return None
 
@@ -1363,6 +1372,7 @@ def analyze_inbound_group_event(obj: dict, bot_msg_ids: set):
         "group_id": gid,
         "user_id": uid,
         "sender_name": sender_name,
+        "message_id": str(obj.get("message_id") or "").strip(),
         "plain_text": "",
         # Picture(s) with no meaningful text, and stable ids of those pictures
         "image_only": False,
@@ -1903,6 +1913,14 @@ class GuardBridge:
             if is_prio:
                 any_priority = True
             info_d = info_i if isinstance(info_i, dict) else {}
+            mid = str(info_d.get("message_id") or "").strip()
+            if not mid and raw_i:
+                try:
+                    raw_obj = json.loads(raw_i)
+                    if isinstance(raw_obj, dict):
+                        mid = str(raw_obj.get("message_id") or "").strip()
+                except Exception:
+                    pass
             uid = str(info_d.get("user_id") or "").strip()
             sname = str(info_d.get("sender_name") or uid or "群友").strip()
             txt = str(info_d.get("plain_text") or "").replace("\r", " ").replace("\n", " ").strip()
@@ -1912,11 +1930,12 @@ class GuardBridge:
                 txt = txt[:180] + "…"
             who = f"{sname}({uid})" if uid and uid != sname else sname
             tag = " [@了你]" if is_prio else ""
-            lines.append(f"- {who}{tag}: {txt}")
+            mid_prefix = f"[#{mid}] " if mid else ""
+            lines.append(f"- {mid_prefix}{who}{tag}: {txt}")
 
         header = (
             f"[限流积压汇总] 刚才限流期间共攒下 {len(lines)} 条群消息"
-            "（现已恢复会话，请一并查看并自行把握是否需要回复，不需要就只输出 NO_REPLY）："
+            "（现已恢复会话，如需回复请挑其中具体某一条做 1 对 1 引用回复，不要做大总结；不需要就只输出 NO_REPLY）："
         )
         bundled_text = header + "\n" + "\n".join(lines)
         try:

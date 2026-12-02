@@ -747,6 +747,87 @@ class TestTalkativenessKnob(_PluginTestBase):
         self.assertEqual(gate_hi.allow("g:2", 1018.0, talkativeness=20)[0], False)
         self.assertEqual(gate_hi.allow("g:2", 1018.0, talkativeness=90)[0], True)
 
+    def test_dm_busy_queue_coalescing(self):
+        import asyncio
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "ws_guard_dm_coalesce_test", os.path.join(PROJECT_DIR, "onebot-ws-guard.py")
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        bridge = mod.GuardBridge()
+
+        class _FakeWs:
+            def __init__(self):
+                self.closed = False
+                self.sent = []
+
+            async def send_text(self, text):
+                self.sent.append(text)
+
+        fake_ws = _FakeWs()
+        bridge.client_ws = fake_ws
+
+        ev1 = json.dumps({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 10001,
+            "message_id": 101,
+            "message": [{"type": "text", "data": {"text": "看过了"}}],
+            "raw_message": "看过了",
+        }, ensure_ascii=False)
+        ev2 = json.dumps({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 10001,
+            "message_id": 102,
+            "message": [
+                {"type": "text", "data": {"text": "有点难绷"}},
+                {"type": "image", "data": {"file": "a.jpg", "url": "http://example.com/a.jpg"}},
+            ],
+            "raw_message": "有点难绷[CQ:image,file=a.jpg]",
+        }, ensure_ascii=False)
+        ev3 = json.dumps({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 10001,
+            "message_id": 103,
+            "message": [{"type": "text", "data": {"text": "哈哈哈"}}],
+            "raw_message": "哈哈哈",
+        }, ensure_ascii=False)
+
+        # Single queued item returns unchanged
+        raw_one, role_one = bridge._merge_queued_dm_items("dm:10001", [(ev1, "admin")])
+        self.assertEqual(raw_one, ev1)
+        self.assertEqual(role_one, "admin")
+
+        # 3 queued DMs (including media) coalesce into 1 turn via drain_next
+        bridge.priority_queues["dm:10001"].append((ev1, "admin"))
+        bridge.priority_queues["dm:10001"].append((ev2, "member"))
+        bridge.priority_queues["dm:10001"].append((ev3, "member"))
+
+        asyncio.run(bridge.drain_next("dm:10001"))
+
+        self.assertEqual(len(bridge.priority_queues["dm:10001"]), 0)
+        self.assertEqual(len(fake_ws.sent), 1)
+        merged = json.loads(fake_ws.sent[0])
+        self.assertEqual(merged["message_id"], 103)
+        self.assertEqual(bridge.active_turn_role.get("dm:10001"), "admin")
+        texts = [
+            s["data"]["text"]
+            for s in merged["message"]
+            if isinstance(s, dict) and s.get("type") == "text"
+        ]
+        images = [
+            s for s in merged["message"] if isinstance(s, dict) and s.get("type") == "image"
+        ]
+        self.assertEqual("".join(texts), "看过了\n有点难绷\n哈哈哈")
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["data"]["file"], "a.jpg")
+        self.assertIn("看过了\n有点难绷[CQ:image,file=a.jpg]\n哈哈哈", merged["raw_message"])
+
 
 if __name__ == "__main__":
     unittest.main()

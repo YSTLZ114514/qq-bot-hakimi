@@ -1945,6 +1945,74 @@ class GuardBridge:
         log(f"Merged {len(items) - 1} deferred msg(s) with incoming msg in {chat_key}")
         return self._build_deferred_batch_raw(items)
 
+    def _merge_queued_dm_items(self, chat_key: str, items: list) -> tuple[str, str]:
+        """Coalesce multiple queued DM messages received while busy into one OneBot v11 event."""
+        norm = []
+        for it in items:
+            if isinstance(it, tuple):
+                norm.append((it[0], it[1] if len(it) > 1 else "member"))
+            else:
+                norm.append((it, "member"))
+        if len(norm) == 1:
+            return norm[0]
+
+        parsed = []
+        for raw_i, role_i in norm:
+            try:
+                obj = json.loads(raw_i)
+                if isinstance(obj, dict):
+                    parsed.append((obj, role_i))
+            except Exception:
+                continue
+        if len(parsed) < 2:
+            return norm[-1]
+
+        base = dict(parsed[-1][0])
+        merged_segs = []
+        raw_parts = []
+        any_admin = False
+
+        for ev, role_i in parsed:
+            if role_i == "admin":
+                any_admin = True
+            segs = []
+            msg_val = ev.get("message")
+            if isinstance(msg_val, list):
+                segs = [dict(s) for s in msg_val if isinstance(s, dict)]
+            elif isinstance(msg_val, str) and msg_val.strip():
+                segs = [{"type": "text", "data": {"text": msg_val}}]
+            elif isinstance(ev.get("raw_message"), str) and ev.get("raw_message").strip():
+                segs = [{"type": "text", "data": {"text": ev["raw_message"]}}]
+
+            if segs:
+                if merged_segs:
+                    if (
+                        merged_segs[-1].get("type") == "text"
+                        and segs[0].get("type") == "text"
+                    ):
+                        prev_txt = str((merged_segs[-1].get("data") or {}).get("text") or "")
+                        cur_txt = str((segs[0].get("data") or {}).get("text") or "")
+                        merged_segs[-1]["data"] = dict(merged_segs[-1].get("data") or {}, text=f"{prev_txt}\n{cur_txt}")
+                        segs = segs[1:]
+                    elif merged_segs[-1].get("type") == "text":
+                        prev_txt = str((merged_segs[-1].get("data") or {}).get("text") or "")
+                        merged_segs[-1]["data"] = dict(merged_segs[-1].get("data") or {}, text=f"{prev_txt}\n")
+                    else:
+                        merged_segs.append({"type": "text", "data": {"text": "\n"}})
+                merged_segs.extend(segs)
+
+            rm = str(ev.get("raw_message") or "").strip()
+            if rm:
+                raw_parts.append(rm)
+
+        if merged_segs:
+            base["message"] = merged_segs
+        if raw_parts:
+            base["raw_message"] = "\n".join(raw_parts)
+        final_role = "admin" if any_admin else parsed[-1][1]
+        log(f"Coalesced {len(items)} queued DM msg(s) into 1 turn in {chat_key}")
+        return json.dumps(base, ensure_ascii=False), final_role
+
     def defer_group_message(
         self,
         chat_key: str,
@@ -2164,6 +2232,17 @@ class GuardBridge:
 
         # 1. Priority queue first (explicit @bot / reply / name call / DM)
         pq = self.priority_queues.get(chat_key)
+        if chat_key.startswith("dm:") and pq:
+            dm_items = []
+            while pq:
+                dm_items.append(pq.popleft())
+            raw, role = self._merge_queued_dm_items(chat_key, dm_items)
+            self.mark_chat_busy(chat_key, actor_role=role)
+            try:
+                await self.client_ws.send_text(raw)
+            except Exception:
+                self.busy_chats.pop(chat_key, None)
+            return
         while pq:
             item = pq.popleft()
             is_soft_queued = False

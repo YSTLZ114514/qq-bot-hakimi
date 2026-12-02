@@ -533,6 +533,13 @@ def _stage_common(stage_root):
         with open(dst_path, "wb") as gf:
             gf.write(gemini_bytes)
 
+    memes_src = os.path.join(PROJECT_DIR, "workspace", "memes", "agy-meme")
+    if os.path.isdir(memes_src):
+        _copy_tree_filtered(
+            memes_src,
+            os.path.join(stage_root, "workspace", "memes", "agy-meme"),
+        )
+
     # 4. Sanitized docs & patches
     tpl_dir = os.path.join(INSTALLER_DIR, "templates")
     _copy_file(

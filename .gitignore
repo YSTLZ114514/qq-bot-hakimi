@@ -18,9 +18,12 @@ vertex-sa*.json
 /backup/
 /chat-sandbox/
 
-# === Workspace: track persona GEMINI.md only; ignore all personal workspace files ===
+# === Workspace: track persona GEMINI.md & shared meme pack only; ignore personal files ===
 /workspace/*
 !/workspace/GEMINI.md
+!/workspace/memes/
+/workspace/memes/*
+!/workspace/memes/agy-meme/
 
 # === Compiled binaries, build outputs & third-party tools ===
 /.tools/

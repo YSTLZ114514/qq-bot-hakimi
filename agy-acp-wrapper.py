@@ -267,18 +267,22 @@ BLOCKED_TOOL_REPLY = os.environ.get("BLOCKED_TOOL_REPLY", "这个不行").strip(
 # back as if it were the model's reply. Anchored at the start so a normal answer
 # that merely mentions such an error is left alone.
 UPSTREAM_ERROR_RE = re.compile(
-    r"^\s*(?:"
+    r"^\s*(?:⚠️\s*)?(?:"
     r"The prompt could not be submitted"
     r"|The prompt contains sensitive words"
     r"|An? (?:internal|unexpected|unknown) error (?:has )?occurred"
     r"|Something went wrong"
     r"|Request failed"
+    r"|agent executor error\s*:"
+    r"|A response attempt was discarded\b"
+    r"|Output retries exhausted\b"
     r"|(?:API )?Error\s*[:：]?\s*\d{3}\b"
     r"|\{\s*\"error\""
     r"|RESOURCE_EXHAUSTED"
     r")",
     re.IGNORECASE,
 )
+_AGENT_EXEC_ERROR_RE = re.compile(r"^\s*(?:⚠️\s*)?agent executor error\s*:", re.IGNORECASE)
 CJK_CHAR_RE = re.compile(r"[一-鿿]")
 
 
@@ -291,6 +295,10 @@ def is_upstream_error_text(text):
         return False
     s = text.strip()
     if any(s.startswith(p) for p in _GEMINI_ERR_PREFIXES):
+        return True
+    if _AGENT_EXEC_ERROR_RE.match(s):
+        return True
+    if "unspecified provider stop reason" in s.lower() and "output retries exhausted" in s.lower() and not CJK_CHAR_RE.search(s):
         return True
     return bool(UPSTREAM_ERROR_RE.match(s)) and not CJK_CHAR_RE.search(s)
 
@@ -2259,11 +2267,12 @@ def main():
         if not session_id:
             return original_resp
         # In `agy` CLI mode, honor AGY_MODEL / AGY_ADMIN_DM_MODEL from bot.env
+        # (defaulting to gemini-4-hydrogen to match WebUI & bot.env.example).
         if not use_gemini_api:
             raw_agy_model = (
-                (os.environ.get("AGY_ADMIN_DM_MODEL") or os.environ.get("AGY_MODEL") or "").strip()
+                (os.environ.get("AGY_ADMIN_DM_MODEL") or os.environ.get("AGY_MODEL") or "gemini-4-hydrogen").strip()
                 if PRIVILEGED_SESSION
-                else (os.environ.get("AGY_MODEL") or "").strip()
+                else (os.environ.get("AGY_MODEL") or "gemini-4-hydrogen").strip()
             )
             if raw_agy_model:
                 target_agy_model = gemini_api_client.resolve_agy_cli_model(raw_agy_model)
@@ -2984,14 +2993,22 @@ def main():
                     and ADMIN_QQ_IDS
                     and any(f"({aid})" in (clean_body or "") for aid in ADMIN_QQ_IDS)
                 )
+                _batch_has_admin_addressed = bool(
+                    ADMIN_QQ_IDS
+                    and any(f"({aid}) [@了你]" in (clean_body or "") for aid in ADMIN_QQ_IDS)
+                )
                 mode_body = (
                     "刚才因群聊频率限制，系统把限流期间的群消息攒到一起现在统一发给你。"
                     f"请快速扫一遍后**只挑其中具体某一条消息 1 对 1 接茬或锐评**{q_pick_one}，"
                     "**严禁把多个人的发言打包概括成总结陈词**；"
                     + (
-                        "【强规则·主人发言必回】这批消息中包含主人（管理员）的发言，已开启「管理员每次发言必回」，请务必自然回应主人，严禁输出 NO_REPLY！"
-                        if _batch_has_admin
-                        else "如果话题已经过去、没什么意思、或者你不想搭理，就直接严格只输出 NO_REPLY。"
+                        "【强规则·主人点名必回】这批消息中包含主人（管理员）主动 @你/回复你的发言，请务必 1 对 1 回应主人，严禁输出 NO_REPLY！"
+                        if _batch_has_admin_addressed
+                        else (
+                            "【强规则·主人发言必回】这批消息中包含主人（管理员）的发言，已开启「管理员每次发言必回」，请务必自然回应主人，严禁输出 NO_REPLY！"
+                            if _batch_has_admin
+                            else "如果话题已经过去、没什么意思、或者你不想搭理，就直接严格只输出 NO_REPLY。"
+                        )
                     )
                 )
             elif admin_always_reply:
@@ -3003,7 +3020,10 @@ def main():
             elif directly_addressed:
                 mode_tag = "群聊触发状态"
                 if is_admin:
-                    mode_body = f"主人在群里 @了你 / 回复了你 / 叫了你的名字。直接 1 对 1 顺着主人这句接茬或吐槽{q_pref_parens}；但如果只是随口提及、无意义刷屏或你此刻不想接话，也可以只输出 NO_REPLY。"
+                    mode_body = (
+                        f"【强规则·主人主动点名必回】主人在群里明确 @了你 / 回复了你 / 叫了你的名字。"
+                        f"无论说得长短或内容如何，本轮都**必须直接 1 对 1 回应主人{q_pref_parens}，严禁输出 NO_REPLY 或无视主人**！"
+                    )
                 else:
                     if talk_lv <= 25:
                         addr_desire = "（当前发言欲望偏低/高冷：无聊、敷衍或不想搭理的 @ 直接输出 NO_REPLY）"

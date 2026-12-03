@@ -187,6 +187,138 @@ class TestSecurityFixes(unittest.TestCase):
         self.assertEqual(fwd["action"], "send_group_forward_msg")
         self.assertIn("这是一条很长的认真技术解答", fwd["params"]["messages"][0]["data"]["content"][0]["data"]["text"])
 
+        # Two-layer suppression for agy CLI executor errors (wrapper + ws-guard)
+        w_spec = importlib.util.spec_from_file_location(
+            "agy_acp_wrapper_err_test", os.path.join(PROJECT_DIR, "agy-acp-wrapper.py")
+        )
+        wrapper_mod = importlib.util.module_from_spec(w_spec)
+        w_spec.loader.exec_module(wrapper_mod)
+
+        leaked_err = (
+            "⚠️ agent executor error: generating and executing: "
+            "A response attempt was discarded due to an unspecified provider stop reason\n"
+            "Output retries exhausted after 4 attempts"
+        )
+        retries_only = "Output retries exhausted after 4 attempts"
+        normal_chat = "刚才那句报错里出现了 agent executor error 好像是上游抽风了喵"
+
+        self.assertTrue(wrapper_mod.is_upstream_error_text(leaked_err))
+        self.assertTrue(wrapper_mod.is_upstream_error_text(retries_only))
+        self.assertFalse(wrapper_mod.is_upstream_error_text(normal_chat))
+
+        self.assertTrue(guard_mod.is_blocked_outbound({"action": "send_group_msg", "params": {"group_id": 1, "message": leaked_err}}))
+        self.assertTrue(guard_mod.is_blocked_outbound({"action": "send_group_msg", "params": {"group_id": 1, "message": retries_only}}))
+        self.assertFalse(guard_mod.is_blocked_outbound({"action": "send_group_msg", "params": {"group_id": 1, "message": normal_chat}}))
+
+    def test_memes_crud_api_and_security(self) -> None:
+        import base64
+        import urllib.parse
+        from plugins import hakimi_memes
+
+        # Minimal valid 1x1 transparent PNG
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        )
+        png_data_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as td:
+            orig_store_dir = webui_stores.MEME_DIR
+            orig_store_idx = webui_stores.MEME_INDEX_PATH
+            orig_plug_dir = hakimi_memes.MEME_DIR
+            orig_plug_idx = hakimi_memes.INDEX_FILE
+            orig_sync = webui_stores._sync_sandbox_with_plugins
+            try:
+                webui_stores.MEME_DIR = td
+                webui_stores.MEME_INDEX_PATH = os.path.join(td, "stickers_index.json")
+                hakimi_memes.MEME_DIR = td
+                hakimi_memes.INDEX_FILE = os.path.join(td, "stickers_index.json")
+                webui_stores._sync_sandbox_with_plugins = lambda: (True, "")
+                hakimi_memes.invalidate_cache()
+
+                srv = webui_server.HajimiHTTPServer(("127.0.0.1", 0), webui_server.HajimiRequestHandler)
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    def _req(method, path, body=None):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        headers = {}
+                        raw = None
+                        if body is not None:
+                            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                            headers["Content-Type"] = "application/json"
+                        conn.request(method, path, body=raw, headers=headers)
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        ct = resp.getheader("Content-Type") or ""
+                        conn.close()
+                        return resp.status, ct, data
+
+                    # 1. Invalid image magic bytes rejected (400)
+                    st_bad, _, _ = _req("POST", "/api/memes", {
+                        "name": "坏图",
+                        "image_base64": base64.b64encode(b"not-an-image").decode("ascii"),
+                    })
+                    self.assertEqual(st_bad, 400)
+
+                    # 2. Add valid PNG sticker
+                    st_add, _, b_add = _req("POST", "/api/memes", {
+                        "name": "测试喵",
+                        "category": "自定义",
+                        "keywords": "测试,开心",
+                        "emoji": "😺",
+                        "image_base64": png_data_uri,
+                    })
+                    self.assertEqual(st_add, 200)
+                    j_add = json.loads(b_add.decode("utf-8"))
+                    self.assertTrue(j_add["ok"])
+                    self.assertEqual(j_add["data"]["item"]["id"], "01")
+                    self.assertEqual(j_add["data"]["total"], 1)
+
+                    # 3. List & serve binary file + block path traversal
+                    st_list, _, b_list = _req("GET", "/api/memes?q=" + urllib.parse.quote("测试"))
+                    self.assertEqual(st_list, 200)
+                    self.assertEqual(json.loads(b_list.decode("utf-8"))["data"]["filtered_total"], 1)
+
+                    st_img, ct_img, b_img = _req("GET", "/api/memes/file/01")
+                    self.assertEqual(st_img, 200)
+                    self.assertEqual(ct_img, "image/png")
+                    self.assertEqual(b_img, png_bytes)
+
+                    st_trav, _, _ = _req("GET", "/api/memes/file/..%2Fbot.env")
+                    self.assertIn(st_trav, (400, 403, 404))
+
+                    # 4. Plugin resolves newly added sticker dynamically
+                    resolved = hakimi_memes.resolve_sticker("01")
+                    self.assertIsNotNone(resolved)
+                    self.assertEqual(resolved["name"], "测试喵")
+
+                    # 5. Update metadata
+                    st_upd, _, b_upd = _req("PUT", "/api/memes/01", {
+                        "name": "改名喵",
+                        "keywords": "新关键词",
+                    })
+                    self.assertEqual(st_upd, 200)
+                    self.assertEqual(json.loads(b_upd.decode("utf-8"))["data"]["item"]["name"], "改名喵")
+
+                    # 6. Delete sticker & verify file removed
+                    st_del, _, b_del = _req("DELETE", "/api/memes/01")
+                    self.assertEqual(st_del, 200)
+                    self.assertEqual(json.loads(b_del.decode("utf-8"))["data"]["total"], 0)
+                    st_gone, _, _ = _req("GET", "/api/memes/file/01")
+                    self.assertEqual(st_gone, 404)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t.join(timeout=2)
+            finally:
+                webui_stores.MEME_DIR = orig_store_dir
+                webui_stores.MEME_INDEX_PATH = orig_store_idx
+                hakimi_memes.MEME_DIR = orig_plug_dir
+                hakimi_memes.INDEX_FILE = orig_plug_idx
+                webui_stores._sync_sandbox_with_plugins = orig_sync
+                hakimi_memes.invalidate_cache()
+
     def test_webui_host_csrf_and_secret_masking(self) -> None:
         # 1. Secret masking in stores.get_config / get_workbench_state
         cfg = webui_stores.get_config()

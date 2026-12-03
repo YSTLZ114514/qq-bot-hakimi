@@ -8,6 +8,7 @@ Covers:
 - Workspace & backup read-only file browser (realpath-confined)
 """
 
+import base64
 import datetime
 import difflib
 import hashlib
@@ -63,6 +64,9 @@ GEMINI_PATH = os.path.join(WORKSPACE_DIR, "GEMINI.md")
 SANDBOX_GEMINI_PATH = os.path.join(SANDBOX_DIR, "GEMINI.md")
 CHARACTER_CARD_PATH = os.path.join(DOCS_DIR, "CHARACTER_CARD.md")
 WEBUI_PRESETS_PATH = os.path.join(DATA_DIR, "webui_presets.json")
+MEME_DIR = os.path.join(WORKSPACE_DIR, "memes", "agy-meme")
+MEME_INDEX_PATH = os.path.join(MEME_DIR, "stickers_index.json")
+MAX_MEME_IMAGE_BYTES = 5 * 1024 * 1024
 _DEFAULT_NAPCAT_CONFIG_DIR = (
     os.environ.get("NAPCAT_CONFIG_DIR", "").strip()
     or os.path.join(PROJECT_DIR, "napcat", "config")
@@ -2728,3 +2732,395 @@ def rescan_plugins() -> Dict[str, Any]:
     synced, err = _sync_sandbox_with_plugins()
     state = get_plugins_state(force=True)
     return _attach_sandbox_sync_result(state, synced, err)
+
+
+# ---------------------------------------------------------------------------
+# Meme / Sticker Pack Store (`workspace/memes/agy-meme/`)
+# ---------------------------------------------------------------------------
+
+_MEME_DEFAULT_CATEGORIES = ("开心", "调皮", "傲娇", "委屈", "震惊", "无语", "吐槽", "可爱", "自定义")
+_MEME_DATA_URI_RE = re.compile(r"^data:image/[a-zA-Z0-9.+-]+;base64,", re.IGNORECASE)
+_MEME_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\s]+')
+
+
+def _detect_meme_image_format(raw_bytes: bytes) -> Tuple[str, str]:
+    """Validate image magic bytes and return (extension, mime_type)."""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", "image/gif"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    raise StoreError("不支持的图片格式，请上传 PNG / JPG / GIF / WEBP 格式的表情包", status_code=400)
+
+
+def _decode_meme_image_b64(raw_b64: Any) -> Tuple[bytes, str, str]:
+    """Decode base64 image payload (with optional data-URI prefix) and validate size & magic bytes."""
+    s = str(raw_b64 or "").strip()
+    if not s:
+        raise StoreError("请先选择要上传的表情包图片", status_code=400)
+    s = _MEME_DATA_URI_RE.sub("", s, count=1).strip()
+    s = re.sub(r"\s+", "", s)
+    # Fast upper-bound check before allocating decoded buffer
+    if len(s) > int(MAX_MEME_IMAGE_BYTES * 1.4) + 128:
+        raise StoreError(f"图片文件过大（上限 {MAX_MEME_IMAGE_BYTES // (1024 * 1024)} MB）", status_code=413)
+    try:
+        raw_bytes = base64.b64decode(s, validate=True)
+    except Exception:
+        raise StoreError("图片 Base64 数据格式无效", status_code=400)
+    if not raw_bytes:
+        raise StoreError("图片数据为空", status_code=400)
+    if len(raw_bytes) > MAX_MEME_IMAGE_BYTES:
+        raise StoreError(f"图片文件过大（上限 {MAX_MEME_IMAGE_BYTES // (1024 * 1024)} MB）", status_code=413)
+    ext, mime = _detect_meme_image_format(raw_bytes)
+    return raw_bytes, ext, mime
+
+
+def _safe_meme_filename(meme_id: str, name: str, ext: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(meme_id or "").strip()) or "01"
+    safe_name = _MEME_UNSAFE_FILENAME_RE.sub("_", str(name or "").strip()).strip("._")[:28]
+    if not safe_name:
+        safe_name = "sticker"
+    fname = f"{safe_id}_{safe_name}{ext}"
+    if os.path.basename(fname) != fname:
+        fname = f"{safe_id}_sticker{ext}"
+    return fname
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".meme_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        atomic_replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _read_meme_index_entries() -> list:
+    if not os.path.isfile(MEME_INDEX_PATH):
+        return []
+    try:
+        with open(MEME_INDEX_PATH, "r", encoding="utf-8-sig") as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, list) else []
+    except Exception as exc:
+        raise StoreError(f"读取表情包索引失败: {exc}", status_code=500)
+
+
+def _write_meme_index_entries(entries: list) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(MEME_INDEX_PATH)), exist_ok=True)
+    text = json.dumps(entries, ensure_ascii=False, indent=2) + "\n"
+    bot_env.atomic_write_text(MEME_INDEX_PATH, text)
+
+
+def _invalidate_meme_plugin_cache() -> None:
+    try:
+        from plugins import hakimi_memes as _hm  # noqa: E402
+        if hasattr(_hm, "invalidate_cache"):
+            _hm.invalidate_cache()
+    except Exception:
+        pass
+
+
+def _enrich_meme_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+    sid = str(entry.get("id") or "").strip()
+    fname = os.path.basename(str(entry.get("filename") or "").strip())
+    full_path = os.path.join(MEME_DIR, fname) if fname else ""
+    exists = bool(fname and full_path and _is_confined(full_path, MEME_DIR) and os.path.isfile(full_path))
+    size_bytes = 0
+    mtime = 0
+    if exists:
+        try:
+            st = os.stat(full_path)
+            size_bytes = int(st.st_size)
+            mtime = int(st.st_mtime)
+        except OSError:
+            pass
+    return {
+        "id": sid,
+        "name": str(entry.get("name") or "").strip(),
+        "emoji": str(entry.get("emoji") or "").strip(),
+        "category": str(entry.get("category") or "自定义").strip() or "自定义",
+        "keywords": str(entry.get("keywords") or "").strip(),
+        "filename": fname,
+        "exists": exists,
+        "size_bytes": size_bytes,
+        "mtime": mtime,
+        "url": f"/api/memes/file/{sid}",
+    }
+
+
+def _clean_meme_meta_fields(payload: Dict[str, Any], fallback: Dict[str, Any] = None) -> Dict[str, str]:
+    fb = fallback or {}
+    name = str(payload.get("name") if "name" in payload else fb.get("name", "")).strip()
+    name = re.sub(r"[\r\n\t]+", " ", name).strip()
+    if not name:
+        raise StoreError("请填写表情包名称", status_code=400)
+    if len(name) > 24:
+        raise StoreError("表情包名称不能超过 24 个字符", status_code=400)
+    category = str(payload.get("category") if "category" in payload else fb.get("category", "自定义")).strip()
+    category = re.sub(r"[\r\n\t]+", " ", category).strip()[:16] or "自定义"
+    keywords = str(payload.get("keywords") if "keywords" in payload else fb.get("keywords", "")).strip()
+    keywords = re.sub(r"[\r\n\t]+", " ", keywords).strip()[:120]
+    emoji = str(payload.get("emoji") if "emoji" in payload else fb.get("emoji", "")).strip()
+    emoji = re.sub(r"[\r\n\t]+", "", emoji)[:8]
+    return {
+        "name": name,
+        "category": category,
+        "keywords": keywords,
+        "emoji": emoji,
+    }
+
+
+def list_memes(q: str = "", category: str = "") -> Dict[str, Any]:
+    """Return all stickers in workspace/memes/agy-meme/ with optional search/category filtering."""
+    raw_entries = _read_meme_index_entries()
+    all_items = [_enrich_meme_entry(e) for e in raw_entries if isinstance(e, dict) and str(e.get("id") or "").strip()]
+    cat_set = list(_MEME_DEFAULT_CATEGORIES)
+    for it in all_items:
+        c = it.get("category") or ""
+        if c and c not in cat_set:
+            cat_set.append(c)
+
+    q_low = str(q or "").strip().lower()
+    cat_flt = str(category or "").strip()
+    filtered = []
+    for it in all_items:
+        if cat_flt and cat_flt != "all" and it["category"] != cat_flt:
+            continue
+        if q_low:
+            hay = " ".join([it["id"], it["name"], it["category"], it["keywords"], it["emoji"], it["filename"]]).lower()
+            if q_low not in hay:
+                continue
+        filtered.append(it)
+
+    plugin_enabled = True
+    plugin_settings: Dict[str, Any] = {}
+    try:
+        plugin_enabled = bool(bot_plugins.is_enabled("hakimi_memes"))
+        cfg = bot_plugins.load_config()
+        plugin_settings = dict(((cfg.get("plugins") or {}).get("hakimi_memes") or {}).get("settings") or {})
+    except Exception:
+        pass
+
+    return {
+        "items": filtered,
+        "total": len(all_items),
+        "filtered_total": len(filtered),
+        "categories": cat_set,
+        "plugin_enabled": plugin_enabled,
+        "plugin_settings": plugin_settings,
+    }
+
+
+def get_meme_file(meme_id: str) -> Tuple[bytes, str, str]:
+    """Return (raw_bytes, mime_type, filename) for an indexed sticker ID (strictly path-confined)."""
+    sid = str(meme_id or "").strip()
+    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+        raise NotFoundError("无效的表情包 ID")
+    entries = _read_meme_index_entries()
+    target_entry = None
+    for e in entries:
+        if isinstance(e, dict) and str(e.get("id") or "").strip() == sid:
+            target_entry = e
+            break
+    if target_entry is None:
+        raise NotFoundError(f"表情包 #{sid} 不存在")
+    fname = os.path.basename(str(target_entry.get("filename") or "").strip())
+    if not fname:
+        raise NotFoundError(f"表情包 #{sid} 缺少文件名")
+    full_path = os.path.join(MEME_DIR, fname)
+    if not _is_confined(full_path, MEME_DIR) or not os.path.isfile(full_path):
+        raise NotFoundError(f"表情包 #{sid} 图片文件不存在")
+    try:
+        with open(full_path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise StoreError(f"读取表情包文件失败: {exc}", status_code=500)
+    try:
+        _, mime = _detect_meme_image_format(data)
+    except StoreError:
+        ext = os.path.splitext(fname)[1].lower()
+        mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}.get(ext, "application/octet-stream")
+    return data, mime, fname
+
+
+def add_meme(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Upload a new custom sticker into workspace/memes/agy-meme/, update index, and sync sandbox."""
+    if not isinstance(payload, dict):
+        raise StoreError("请求体必须是 JSON 对象", status_code=400)
+    meta = _clean_meme_meta_fields(payload)
+    raw_bytes, ext, _mime = _decode_meme_image_b64(payload.get("image_base64"))
+
+    os.makedirs(MEME_DIR, exist_ok=True)
+    lock_path = MEME_INDEX_PATH + ".lock"
+    with file_lock(lock_path, exclusive=True):
+        entries = _read_meme_index_entries()
+        existing_ids = set()
+        max_num = 0
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            eid = str(e.get("id") or "").strip()
+            if eid:
+                existing_ids.add(eid)
+                if eid.isdigit():
+                    max_num = max(max_num, int(eid))
+        next_num = max_num + 1
+        while f"{next_num:02d}" in existing_ids or str(next_num) in existing_ids:
+            next_num += 1
+        new_id = f"{next_num:02d}"
+
+        fname = _safe_meme_filename(new_id, meta["name"], ext)
+        full_path = os.path.join(MEME_DIR, fname)
+        if not _is_confined(full_path, MEME_DIR):
+            raise StoreError("非法的表情包目标路径", status_code=400)
+        _atomic_write_bytes(full_path, raw_bytes)
+
+        new_entry = {
+            "id": new_id,
+            "name": meta["name"],
+            "emoji": meta["emoji"],
+            "category": meta["category"],
+            "keywords": meta["keywords"],
+            "filename": fname,
+        }
+        entries.append(new_entry)
+        _write_meme_index_entries(entries)
+
+    _invalidate_meme_plugin_cache()
+    synced, sync_err = _sync_sandbox_with_plugins()
+    return _attach_sandbox_sync_result(
+        {"item": _enrich_meme_entry(new_entry), "total": len(entries)},
+        synced,
+        sync_err,
+    )
+
+
+def update_meme(meme_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Update metadata and optionally replace the image of an existing sticker."""
+    if not isinstance(payload, dict):
+        raise StoreError("请求体必须是 JSON 对象", status_code=400)
+    sid = str(meme_id or "").strip()
+    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+        raise NotFoundError("无效的表情包 ID")
+
+    new_img_bytes = None
+    new_ext = ""
+    if str(payload.get("image_base64") or "").strip():
+        new_img_bytes, new_ext, _ = _decode_meme_image_b64(payload.get("image_base64"))
+
+    os.makedirs(MEME_DIR, exist_ok=True)
+    lock_path = MEME_INDEX_PATH + ".lock"
+    with file_lock(lock_path, exclusive=True):
+        entries = _read_meme_index_entries()
+        idx_found = None
+        for i, e in enumerate(entries):
+            if isinstance(e, dict) and str(e.get("id") or "").strip() == sid:
+                idx_found = i
+                break
+        if idx_found is None:
+            raise NotFoundError(f"表情包 #{sid} 不存在")
+
+        old_entry = dict(entries[idx_found])
+        meta = _clean_meme_meta_fields(payload, fallback=old_entry)
+        old_fname = os.path.basename(str(old_entry.get("filename") or "").strip())
+        final_fname = old_fname
+
+        if new_img_bytes is not None:
+            final_fname = _safe_meme_filename(sid, meta["name"], new_ext)
+            new_path = os.path.join(MEME_DIR, final_fname)
+            if not _is_confined(new_path, MEME_DIR):
+                raise StoreError("非法的表情包目标路径", status_code=400)
+            _atomic_write_bytes(new_path, new_img_bytes)
+
+        updated_entry = {
+            "id": sid,
+            "name": meta["name"],
+            "emoji": meta["emoji"],
+            "category": meta["category"],
+            "keywords": meta["keywords"],
+            "filename": final_fname,
+        }
+        entries[idx_found] = updated_entry
+        _write_meme_index_entries(entries)
+
+        if new_img_bytes is not None and old_fname and old_fname != final_fname:
+            still_used = any(
+                isinstance(e, dict) and os.path.basename(str(e.get("filename") or "").strip()) == old_fname
+                for e in entries
+            )
+            if not still_used:
+                old_path = os.path.join(MEME_DIR, old_fname)
+                if _is_confined(old_path, MEME_DIR) and os.path.isfile(old_path):
+                    try:
+                        os.unlink(old_path)
+                    except OSError:
+                        pass
+
+    _invalidate_meme_plugin_cache()
+    synced, sync_err = _sync_sandbox_with_plugins()
+    return _attach_sandbox_sync_result(
+        {"item": _enrich_meme_entry(updated_entry), "total": len(entries)},
+        synced,
+        sync_err,
+    )
+
+
+def delete_meme(meme_id: str) -> Dict[str, Any]:
+    """Delete a sticker from the index and remove its image file safely, then sync sandbox."""
+    sid = str(meme_id or "").strip()
+    if not sid or "/" in sid or "\\" in sid or ".." in sid:
+        raise NotFoundError("无效的表情包 ID")
+
+    os.makedirs(MEME_DIR, exist_ok=True)
+    lock_path = MEME_INDEX_PATH + ".lock"
+    with file_lock(lock_path, exclusive=True):
+        entries = _read_meme_index_entries()
+        idx_found = None
+        for i, e in enumerate(entries):
+            if isinstance(e, dict) and str(e.get("id") or "").strip() == sid:
+                idx_found = i
+                break
+        if idx_found is None:
+            raise NotFoundError(f"表情包 #{sid} 不存在")
+
+        removed = entries.pop(idx_found)
+        _write_meme_index_entries(entries)
+
+        old_fname = os.path.basename(str(removed.get("filename") or "").strip()) if isinstance(removed, dict) else ""
+        if old_fname:
+            still_used = any(
+                isinstance(e, dict) and os.path.basename(str(e.get("filename") or "").strip()) == old_fname
+                for e in entries
+            )
+            if not still_used:
+                old_path = os.path.join(MEME_DIR, old_fname)
+                if _is_confined(old_path, MEME_DIR) and os.path.isfile(old_path):
+                    try:
+                        os.unlink(old_path)
+                    except OSError:
+                        pass
+
+    _invalidate_meme_plugin_cache()
+    synced, sync_err = _sync_sandbox_with_plugins()
+    return _attach_sandbox_sync_result(
+        {"deleted_id": sid, "total": len(entries)},
+        synced,
+        sync_err,
+    )

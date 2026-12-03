@@ -31,7 +31,7 @@ else:
     from . import napcat_api, services, stores  # noqa: E402
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MB safety limit
+MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MB safety limit (supports base64 meme uploads up to 5 MB)
 
 _MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -43,6 +43,7 @@ _MIME_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
     ".webp": "image/webp",
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
@@ -1258,6 +1259,40 @@ class HajimiRequestHandler(BaseHTTPRequestHandler):
                 if "/" not in plugin_id and plugin_id not in ("", "preset", "reset", "rescan"):
                     body = self._read_json_body()
                     return self._send_ok(stores.update_single_plugin(plugin_id, body))
+
+            # --- Meme / Sticker Pack Management ---
+            if method == "GET" and path == "/api/memes":
+                q = qs.get("q", [""])[0]
+                category = qs.get("category", [""])[0]
+                return self._send_ok(stores.list_memes(q=q, category=category))
+
+            if method == "POST" and path == "/api/memes":
+                body = self._read_json_body()
+                return self._send_ok(stores.add_meme(body))
+
+            if method == "GET" and path.startswith("/api/memes/file/"):
+                mid = urllib.parse.unquote(path[len("/api/memes/file/"):]).strip("/")
+                raw_bytes, mime_type, _fname = stores.get_meme_file(mid)
+                try:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime_type)
+                    self.send_header("Content-Length", str(len(raw_bytes)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self._send_security_headers()
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+            if path.startswith("/api/memes/"):
+                mid = urllib.parse.unquote(path[len("/api/memes/"):]).strip("/")
+                if "/" not in mid and mid not in ("", "file"):
+                    if method == "PUT":
+                        body = self._read_json_body()
+                        return self._send_ok(stores.update_meme(mid, body))
+                    if method == "DELETE":
+                        return self._send_ok(stores.delete_meme(mid))
 
             # --- Persona ---
             if method == "GET" and path == "/api/persona":

@@ -37,7 +37,7 @@ _MEME_TAG_RE = re.compile(
 
 _CACHE_LOCK = threading.Lock()
 _INDEX_CACHE: Dict[str, Any] = {
-    "mtime": 0.0,
+    "stat": None,
     "items": [],
     "by_id": {},
     "by_name": {},
@@ -47,13 +47,24 @@ _COOLDOWN_LOCK = threading.Lock()
 _LAST_SENT_BY_CHAT: Dict[str, float] = {}
 
 
+def invalidate_cache() -> None:
+    """Force the next index read to reload stickers_index.json from disk."""
+    with _CACHE_LOCK:
+        _INDEX_CACHE["stat"] = None
+        _INDEX_CACHE["items"] = []
+        _INDEX_CACHE["by_id"] = {}
+        _INDEX_CACHE["by_name"] = {}
+        _INDEX_CACHE["catalog_line"] = ""
+
+
 def _load_index() -> Dict[str, Any]:
     with _CACHE_LOCK:
         try:
-            mtime = os.path.getmtime(INDEX_FILE)
+            st = os.stat(INDEX_FILE)
+            stat_key = (st.st_mtime_ns, st.st_size)
         except OSError:
             return _INDEX_CACHE
-        if mtime == _INDEX_CACHE["mtime"] and _INDEX_CACHE["items"]:
+        if stat_key == _INDEX_CACHE["stat"] and _INDEX_CACHE["items"]:
             return _INDEX_CACHE
         try:
             with open(INDEX_FILE, "r", encoding="utf-8-sig") as fh:
@@ -93,7 +104,7 @@ def _load_index() -> Dict[str, Any]:
             by_name[name] = rec
             pairs.append(f"{sid}{name}")
 
-        _INDEX_CACHE["mtime"] = mtime
+        _INDEX_CACHE["stat"] = stat_key
         _INDEX_CACHE["items"] = items
         _INDEX_CACHE["by_id"] = by_id
         _INDEX_CACHE["by_name"] = by_name
@@ -114,7 +125,7 @@ def resolve_sticker(token: str) -> Optional[Dict[str, str]]:
     idx = _load_index()
     if raw in idx["by_id"]:
         return idx["by_id"][raw]
-    m_num = re.match(r"^0*(\d{1,2})\b", raw)
+    m_num = re.match(r"^0*(\d{1,4})\b", raw)
     if m_num:
         num = m_num.group(1)
         if num in idx["by_id"]:
@@ -174,19 +185,20 @@ def _send_sticker_async(
 
 class HakimiMemesPlugin(BotPlugin):
     id = "hakimi_memes"
-    name = "哈基米专属表情包（agy-meme 64张）"
-    version = "1.0.0"
+    name = "哈基米专属表情包"
+    version = "1.1.0"
     category = "interaction"
     order = 45
     description = (
-        "内置 agy-meme 64 张紫色哈基米猫娘表情包，模型可在回复末尾附带 [[MEME:编号]] "
-        "自动发送对应贴图，零图片输入 Token 消耗，支持 WebUI 热开关与冷却控制。"
+        "内置 agy-meme 64 张紫色哈基米猫娘表情包，支持在 WebUI「表情包库」自由上传、编辑与删除自定义贴图；"
+        "模型可在回复末尾附带 [[MEME:编号]] 自动发送对应贴图，零图片输入 Token 消耗。"
     )
     author = "agy-meme 移植"
     builtin = False
     default_enabled = True
     hot_reload = True
     affects_sandbox_prompt = True
+    related_views = ("memes",)
 
     token_impact = {
         "level": "low",
@@ -234,13 +246,15 @@ class HakimiMemesPlugin(BotPlugin):
 
     def get_system_prompt_fragment(self, settings: Dict[str, Any]) -> str:
         idx = _load_index()
+        items = idx.get("items") or []
         catalog = idx.get("catalog_line") or ""
         if not catalog:
             return ""
         return (
             "## 哈基米专属表情包（agy-meme）\n\n"
-            "你拥有 64 张自己的紫发哈基米猫娘表情包，但**必须保持低频克制**——绝大多数（90%以上）日常聊天直接回纯文字即可，"
-            "只有在情绪特别强烈（如被主人夸害羞、彻底炸毛、笑到打滚、委屈）或对方明确要看表情包时，才偶尔在回复末尾附带 1 个 `[[MEME:两位编号]]`（如 `[[MEME:23]]`）。"
+            f"你拥有 {len(items)} 张专属表情包，平时聊天请**保持低频克制**——绝大多数（90%以上）日常聊天直接回纯文字即可，"
+            "但在情绪特别强烈（如被主人夸害羞、彻底炸毛、笑到打滚、委屈）或**对方明确让你发表情包时**，"
+            "请在回复末尾附带 1 个 `[[MEME:编号]]`（如 `[[MEME:23]]`）。"
             "系统会自动隐藏标记并发送贴图；绝不要向群友解释 `[[MEME:...]]` 语法。\n"
             f"可用表情编号：{catalog}\n"
         )

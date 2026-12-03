@@ -109,6 +109,14 @@ const ROUTES = [
     icon: 'cat',
     group: '人格与记忆',
   },
+  {
+    id: 'memes',
+    label: '表情包库',
+    title: '表情包管理',
+    subtitle: '浏览、上传、编辑与删除专属表情包，修改后自动同步至 AI 提示词目录。',
+    icon: 'image',
+    group: '人格与记忆',
+  },
 ];
 
 const ROUTE_ALIASES = {

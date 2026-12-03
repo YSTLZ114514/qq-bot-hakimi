@@ -653,6 +653,16 @@ _IDLE_RESET_OUTBOUND_RE = re.compile(
     r")$"
 )
 
+# Belt-and-suspenders filter for agy/CLI raw executor error leaks in outbound QQ messages.
+_UPSTREAM_LEAK_OUTBOUND_RE = re.compile(
+    r"^(?:⚠️\s*)?(?:"
+    r"agent executor error\s*:"
+    r"|A response attempt was discarded\b"
+    r"|Output retries exhausted after \d+ attempts\b"
+    r")",
+    re.IGNORECASE,
+)
+
 # cc-connect's permission prompt and its "still waiting" hint (core/i18n.go
 # MsgPermissionPrompt / MsgPermissionHint) both end with this choice line.
 # While one is outstanding the turn is blocked on the user's reply, so that
@@ -918,6 +928,8 @@ def is_blocked_outbound(obj: dict) -> bool:
     if any(pat in txt for pat in BLOCKED_OUTBOUND_PATTERNS):
         return True
     if SILENT_IDLE_RESET and _IDLE_RESET_OUTBOUND_RE.match(txt.strip()):
+        return True
+    if _UPSTREAM_LEAK_OUTBOUND_RE.match(txt.strip()):
         return True
     return False
 
@@ -2563,7 +2575,10 @@ class GuardBridge:
                 await self.client_ws.send_text(raw)
                 return
 
-            if repeat == "skip" and not (ADMIN_GROUP_ALWAYS_REPLY and info["user_id"] in ADMIN_QQ_IDS):
+            if repeat == "skip" and not (
+                info["user_id"] in ADMIN_QQ_IDS
+                and (ADMIN_GROUP_ALWAYS_REPLY or info.get("priority"))
+            ):
                 # Just another copy of a chain: nothing new for the model to answer
                 self.record_skipped(info)
                 return

@@ -527,6 +527,16 @@ class TestWrapperEndToEnd(unittest.TestCase):
         self.assertNotIn("[[QQ:reply", t6)
         self.assertFalse("".join(self.chunks).startswith("[CQ:reply"))
 
+        # 7) Admin explicitly addressing bot in group when ADMIN_GROUP_ALWAYS_REPLY=0 must enforce mandatory reply
+        msgs.append(_gmsg(204, 10000001, "主人", "哈基米 发个表情包 TRIGGER_PLAIN_REPLY", now + 10))
+        self.set_messages(msgs)
+        self.chunks.clear()
+        self.assertEqual(self.prompt(10000001, "主人", "哈基米 发个表情包 TRIGGER_PLAIN_REPLY")["result"]["stopReason"], "end_turn")
+        self.udp_done()
+        t7, _ = self.last_prompt()
+        self.assertIn("【强规则·主人主动点名必回】", t7)
+        self.assertIn("严禁输出 NO_REPLY", t7)
+
 
 if __name__ == "__main__":
     unittest.main()

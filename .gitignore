@@ -24,6 +24,7 @@ vertex-sa*.json
 !/workspace/memes/
 /workspace/memes/*
 !/workspace/memes/agy-meme/
+/workspace/memes/agy-meme/*.lock
 
 # === Compiled binaries, build outputs & third-party tools ===
 /.tools/

@@ -399,7 +399,7 @@ export async function mount(container, ctx) {
                 <label class="form-group">
                   <span class="text-xs text-muted">超预算触发动作</span>
                   <select class="select" name="over_budget_action">
-                    <option value="switch_agy" ${cfg.over_budget_action === 'switch_agy' ? 'selected' : ''}>自动切换 Antigravity CLI (agy)（$300/总限额无缝续跑）</option>
+                    <option value="switch_agy" ${cfg.over_budget_action === 'switch_agy' ? 'selected' : ''}>自动切换 Antigravity CLI (agy)（达到赠金或预算上限）</option>
                     <option value="downgrade" ${cfg.over_budget_action === 'downgrade' ? 'selected' : ''}>自动降级省钱模型（推荐）</option>
                     <option value="pause_group" ${cfg.over_budget_action === 'pause_group' ? 'selected' : ''}>暂停群聊（管理员私聊保留）</option>
                     <option value="pause_all" ${cfg.over_budget_action === 'pause_all' ? 'selected' : ''}>暂停全部非管理员会话</option>
@@ -813,6 +813,10 @@ export async function mount(container, ctx) {
       const isAgy = Boolean(bk.is_using_agy);
       const agyReady = Boolean(bk.agy_available);
       const autoSwitchOn = cfg.over_budget_action === 'switch_agy';
+      const cap = Number(bud.switch_limit_usd || 0);
+      const creditLeft = cap ? Number(bud.switch_remaining_usd) : Number(cr.remaining_usd);
+      const creditMax = cap || Number(cr.total_usd);
+      const percentUsed = creditMax > 0 ? (1 - creditLeft / creditMax) * 100 : 0;
       const agyQ = billing.agy_quota || {};
       const q5h = agyQ.window_5h || {};
       const q7d = agyQ.window_7d || {};
@@ -867,7 +871,7 @@ export async function mount(container, ctx) {
                     本地 agy CLI：${agyReady ? '已就绪' : '未检测到'}
                   </span>
                   <span class="badge badge-sm ${autoSwitchOn ? 'badge-primary' : ''}">
-                    $300 / 总限额自动切 agy：${autoSwitchOn ? '已开启' : '未开启'}
+                    ${cap ? '累计达 ' + escapeHtml(fmtUsd(cap)) : '达到预算'} 自动切 agy：${autoSwitchOn ? '已开启' : '未开启'}
                   </span>
                 </div>
                 <div class="text-xs text-muted">
@@ -877,7 +881,7 @@ export async function mount(container, ctx) {
                 </div>
               </div>
               <div class="row-sm" style="flex-wrap:wrap;">
-                ${!autoSwitchOn ? `<button class="btn btn-sm btn-secondary" id="bill-btn-enable-auto-agy">开启 $300 到额自动切 agy</button>` : ''}
+                ${!autoSwitchOn ? `<button class="btn btn-sm btn-secondary" id="bill-btn-enable-auto-agy">开启到额自动切 agy</button>` : ''}
                 <button class="btn btn-sm ${isAgy ? 'btn-secondary' : 'btn-primary'}" id="bill-btn-switch-backend" data-target-backend="${isAgy ? 'gemini_api' : 'agy'}">
                   ${isAgy ? '切回 Gemini API (Vertex)' : '立即切换为 agy CLI'}
                 </button>
@@ -901,10 +905,10 @@ export async function mount(container, ctx) {
               <span class="kpi-sub">约 ${escapeHtml(fmtCny(rngB.cny))} · 今日 ${escapeHtml(fmtUsd(todB.usd))} · 本月 ${escapeHtml(fmtUsd(monB.usd))}</span>
             </div>
             <div class="kpi clickable" id="bill-kpi-credit" title="点击调整试用金与预算">
-              <span class="kpi-label"><span>试用金余额${isAgy ? '（冻结）' : ''}</span>${createIcon('arrowUpRight', 14)}</span>
-              <span class="kpi-value">${escapeHtml(fmtUsd(cr.remaining_usd))}</span>
-              <div class="progress-bar" style="height:5px;margin:4px 0;"><div class="progress-fill" style="width:${Math.min(100, Math.max(1, Number(cr.used_pct || 0))).toFixed(1)}%;"></div></div>
-              <span class="kpi-sub">约 ${escapeHtml(fmtCny(cr.remaining_cny))} / ${escapeHtml(fmtUsd(cr.total_usd))}${cr.days_left != null ? ` · 剩 ${cr.days_left} 天到期` : ''}</span>
+              <span class="kpi-label"><span>${cap ? '距累计切换上限（估算）' : '试用金余额估算'}${isAgy ? '（冻结）' : ''}</span>${createIcon('arrowUpRight', 14)}</span>
+              <span class="kpi-value">${escapeHtml(fmtUsd(creditLeft))}</span>
+              <div class="progress-bar" style="height:5px;margin:4px 0;"><div class="progress-fill" style="width:${Math.min(100, Math.max(1, percentUsed)).toFixed(1)}%;"></div></div>
+              <span class="kpi-sub">约 ${escapeHtml(fmtCny(creditLeft * Number(cfg.usd_to_cny || 0)))} / ${escapeHtml(fmtUsd(creditMax))}${cr.days_left != null ? ` · 剩 ${cr.days_left} 天到期` : ''}</span>
             </div>
             <div class="kpi clickable" id="bill-kpi-budget" title="点击设置总/日/月预算上限与超额动作">
               <span class="kpi-label"><span>预算控制</span>${isAgy ? '<span class="badge badge-sm">agy 模式免限</span>' : budBadge}</span>
@@ -1232,7 +1236,7 @@ export async function mount(container, ctx) {
     mainEl.querySelector('#bill-btn-enable-auto-agy')?.addEventListener('click', async () => {
       try {
         await apiPut('/api/billing/config', { over_budget_action: 'switch_agy' });
-        showToast('已开启「达 $300 / 总预算自动切换 Antigravity CLI (agy)」', 'success');
+        showToast('已开启「达到赠金或预算上限后自动切换 agy」', 'success');
         await fetchDashboard({ loadSelectedDetail: false });
       } catch (e) {
         showToast(`设置失败：${e.message || e}`, 'error');

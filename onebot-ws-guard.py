@@ -311,6 +311,8 @@ def compute_talkativeness_factors(level: int) -> dict:
         "tier_label": tier_label,
     }
 # Group reply pacing (debounce/coalesce delay in seconds, 0 = disabled) & hard per-minute/per-hour caps across all groups
+# A short pause lets a sender finish typing a thought across multiple bubbles.
+BURST_WAIT = max(0.0, min(10.0, _float_env("GUARD_BURST_WAIT_SECS", 3.5)))
 GROUP_PACE_MIN_SECS = max(0.0, _float_env("GUARD_GROUP_PACE_MIN_SECS", 4.0))
 GROUP_PACE_MAX_SECS = max(GROUP_PACE_MIN_SECS, _float_env("GUARD_GROUP_PACE_MAX_SECS", 5.5))
 GROUP_MAX_PER_MIN = max(0, _int_env("GUARD_GROUP_MAX_PER_MIN", 8))
@@ -663,7 +665,7 @@ _IDLE_RESET_OUTBOUND_RE = re.compile(
 
 # Belt-and-suspenders filter for agy/CLI raw executor error leaks in outbound QQ messages.
 _UPSTREAM_LEAK_OUTBOUND_RE = re.compile(
-    r"^(?:⚠️\s*)?(?:"
+    r"^(?:⚠[\ufe0e\ufe0f]?\s*)?(?:"
     r"agent executor error\s*:"
     r"|A response attempt was discarded\b"
     r"|Output retries exhausted after \d+ attempts\b"
@@ -946,7 +948,12 @@ def is_blocked_outbound(obj: dict) -> bool:
         return True
     if SILENT_IDLE_RESET and _IDLE_RESET_OUTBOUND_RE.match(txt.strip()):
         return True
-    if _UPSTREAM_LEAK_OUTBOUND_RE.match(txt.strip()):
+    # A string OneBot message can contain a leading reply tag. Array messages
+    # already had all non-text segments removed by extract_outbound_text.
+    notice = txt.strip()
+    if isinstance(params.get("message"), str) and str(params.get("auto_escape")).lower() != "true":
+        notice = re.sub(r"^\[CQ:reply,[^\]]+\]\s*", "", notice, count=1)
+    if _UPSTREAM_LEAK_OUTBOUND_RE.match(notice):
         return True
     return False
 
@@ -1592,6 +1599,11 @@ class GuardBridge:
         self.active_turn_role = {}
         # Priority queues: chat_key -> deque[(raw_json_str, actor_role)]
         self.priority_queues = collections.defaultdict(lambda: collections.deque(maxlen=10))
+        self.dm_retry_tasks = {}
+        self.burst_deadlines = {}
+        self.dm_pace_tasks = {}
+        self.burst_chats = set()
+        self.disconnected_at = None
         # Latest coalesced ambient message per group: chat_key -> raw_json_str
         self.latest_ambient = {}
         # Ambient (lurking) pacing: gap + NO_REPLY back-off + hourly cap + image budget
@@ -1775,6 +1787,7 @@ class GuardBridge:
         prev_rel = self.release_tasks.pop(chat_key, None)
         if prev_rel and not prev_rel.done() and prev_rel is not asyncio.current_task():
             prev_rel.cancel()
+        self.burst_chats.discard(chat_key)
         self.busy_chats[chat_key] = time.time()
         self.active_turn_role[chat_key] = actor_role
         # A new turn starts: any prompt left from an earlier turn is stale
@@ -1788,6 +1801,10 @@ class GuardBridge:
         dispatched), else "" (handle the message as usual).
         """
         if not _plugin_enabled("repeat_chain"):
+            return ""
+        if is_blocked_outbound({"action": "send_group_msg", "params": {"message": obj.get("message")}}):
+            self.repeat_chains.pop(chat_key, None)
+            info["repeat_key"] = None
             return ""
         sig = repeat_chain.signature(obj.get("message"))
         info["repeat_key"] = sig[0] if sig else None
@@ -2045,6 +2062,8 @@ class GuardBridge:
         # Reserve before awaiting so simultaneous groups respect the same rate cap.
         slot = None if admin_exempt else self.group_rate_record()
         self.mark_chat_busy(chat_key, actor_role=role)
+        if item and item[3] and item[3].get("_burst_count", 1) > 1:
+            self.burst_chats.add(chat_key)
         sent = False
         try:
             await self.client_ws.send_text(raw)
@@ -2133,7 +2152,7 @@ class GuardBridge:
         if raw_parts:
             base["raw_message"] = "\n".join(raw_parts)
         final_role = "admin" if any_admin else parsed[-1][1]
-        log(f"Coalesced {len(items)} queued DM msg(s) into 1 turn in {chat_key}")
+        log(f"Coalesced {len(items)} messages into 1 turn in {chat_key}")
         return json.dumps(base, ensure_ascii=False), final_role
 
     def defer_group_message(
@@ -2190,7 +2209,71 @@ class GuardBridge:
             if cur is asyncio.current_task():
                 self.group_defer_tasks.pop(chat_key, None)
 
+    def _extend_burst(self, key):
+        now = time.monotonic()
+        start, _ = self.burst_deadlines.get(key, (now, now))
+        self.burst_deadlines[key] = (start, min(start + max(9.0, BURST_WAIT), now + BURST_WAIT))
+
+    async def _wait_burst(self, key):
+        while key in self.burst_deadlines:
+            left = self.burst_deadlines[key][1] - time.monotonic()
+            if left <= 0:
+                self.burst_deadlines.pop(key, None)
+                return
+            await asyncio.sleep(left)
+
+    async def _flush_dm_burst(self, key):
+        try:
+            await self._wait_burst(key)
+            # A bubble arriving during the socket write needs a new timer.
+            self.dm_pace_tasks.pop(key, None)
+            await self.drain_next(key)
+        finally:
+            if self.dm_pace_tasks.get(key) is asyncio.current_task():
+                self.dm_pace_tasks.pop(key, None)
+
+    def _queue_dm(self, key, raw, role):
+        self.priority_queues[key].append((raw, role))
+        self._extend_burst(key)
+        if key not in self.dm_pace_tasks:
+            self.dm_pace_tasks[key] = asyncio.create_task(self._flush_dm_burst(key))
+
+    def _append_group_burst(self, key, raw, role, info):
+        # Keep the last event's id for the quote and retain the first @/reply.
+        # Do not combine different senders, repeat offers or unrelated conversations.
+        pending = self.pending_group_paced.get(key)
+        pq = self.priority_queues.get(key)
+        if pending:
+            prev_raw, prev_role, priority, soft, prev = pending
+        elif pq and len(pq[-1]) == 4:
+            prev_raw, prev_role, soft, prev = pq[-1]
+            priority = not soft
+        else:
+            return False
+        if (not BURST_WAIT or not prev or not prev.get("user_id")
+                or prev["user_id"] != info.get("user_id") or info.get("mentioned_other_only")
+                or prev.get("_burst_count", 1) >= 10 or prev.get("_repeat_offer")
+                or time.monotonic() - prev.get("_burst_started", 0) > max(9.0, BURST_WAIT)):
+            return False
+        if info.get("message_id") and info["message_id"] == prev.get("message_id"):
+            return True
+        priority = priority or info.get("priority", False)
+        soft = not priority and (soft or info.get("soft_call", False))
+        merged, _ = self._merge_queued_dm_items(key, [(prev_raw, prev_role), (raw, role)])
+        combined = dict(info, priority=priority, soft_call=soft,
+                        _burst_started=prev["_burst_started"], _burst_count=prev.get("_burst_count", 1) + 1,
+                        plain_text=(prev.get("plain_text", "") + "\n" + info.get("plain_text", "")).strip())
+        role = role if priority or soft else "autonomous"
+        if pending:
+            self.pending_group_paced[key] = (merged, role, priority, soft, combined)
+            self._extend_burst(key)
+        else:
+            pq[-1] = (merged, role, soft, combined)
+        return True
+
     def _enqueue_group_priority(self, chat_key: str, item, info: dict | None = None):
+        if info is not None:
+            info.setdefault("_burst_started", time.monotonic())
         pq = self.priority_queues[chat_key]
         # Keep group priority queue compact (max 2) so spam bursts don't pile up
         while len(pq) >= 2:
@@ -2255,6 +2338,8 @@ class GuardBridge:
             return
 
         self.pending_group_paced[chat_key] = (raw, role, is_priority, is_soft, info)
+        info.setdefault("_burst_started", time.monotonic())
+        self._extend_burst(chat_key)
         self.group_pace_tasks[chat_key] = asyncio.create_task(
             self._run_group_paced_dispatch(chat_key, delay)
         )
@@ -2262,8 +2347,11 @@ class GuardBridge:
     async def _run_group_paced_dispatch(self, chat_key: str, delay: float):
         try:
             await asyncio.sleep(delay)
+            await self._wait_burst(chat_key)
+            if not self.client_ws or self.client_ws.closed:
+                return  # Reconnection will re-arm the timer.
             pending = self.pending_group_paced.pop(chat_key, None)
-            if not pending or not self.client_ws or self.client_ws.closed:
+            if not pending:
                 return
             raw, role, is_priority, is_soft, info = pending
             _maybe_reload_live_guard_flags()
@@ -2336,10 +2424,44 @@ class GuardBridge:
                         await asyncio.sleep(pace_gap)
             self.busy_chats.pop(chat_key, None)
             self.active_turn_role.pop(chat_key, None)
+            self.burst_chats.discard(chat_key)
             self.awaiting_permission.pop(chat_key, None)
             await self.drain_next(chat_key)
         except asyncio.CancelledError:
             pass
+
+    def _retry_dm(self, chat_key):
+        async def retry():
+            await asyncio.sleep(3)
+            self.dm_retry_tasks.pop(chat_key, None)
+            await self.drain_next(chat_key)
+
+        task = self.dm_retry_tasks.get(chat_key)
+        if task is None or task.done():
+            self.dm_retry_tasks[chat_key] = asyncio.create_task(retry())
+
+    async def _send_queued_dm(self, chat_key, pq):
+        # Leave the snapshot in the deque until the write finishes. Other events
+        # may arrive or evict old items during drain(), so commit by identity.
+        snapshot = list(pq)
+        raw, role = self._merge_queued_dm_items(chat_key, snapshot)
+        self.mark_chat_busy(chat_key, actor_role=role)
+        if len(snapshot) > 1:
+            self.burst_chats.add(chat_key)
+        try:
+            await self.client_ws.send_text(raw)
+        except (Exception, asyncio.CancelledError) as exc:
+            self.busy_chats.pop(chat_key, None)
+            self.active_turn_role.pop(chat_key, None)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            log(f"DM dispatch failed in {chat_key}, queued for retry: {type(exc).__name__}")
+            if self.client_ws and not self.client_ws.closed:
+                self._retry_dm(chat_key)
+            return
+        for item in snapshot:
+            if pq and pq[0] is item:
+                pq.popleft()
 
     async def drain_next(self, chat_key: str):
         if not self.client_ws or self.client_ws.closed:
@@ -2350,15 +2472,9 @@ class GuardBridge:
         # 1. Priority queue first (explicit @bot / reply / name call / DM)
         pq = self.priority_queues.get(chat_key)
         if chat_key.startswith("dm:") and pq:
-            dm_items = []
-            while pq:
-                dm_items.append(pq.popleft())
-            raw, role = self._merge_queued_dm_items(chat_key, dm_items)
-            self.mark_chat_busy(chat_key, actor_role=role)
-            try:
-                await self.client_ws.send_text(raw)
-            except Exception:
-                self.busy_chats.pop(chat_key, None)
+            if chat_key in self.burst_deadlines:
+                return  # The active debounce task drains after the last bubble.
+            await self._send_queued_dm(chat_key, pq)
             return
         while pq:
             item = pq.popleft()
@@ -2596,10 +2712,7 @@ class GuardBridge:
                     log(f"Permission reply from {chat_key} passed through busy gate")
                     await self.client_ws.send_text(raw)
                     return
-                self.priority_queues[chat_key].append((raw, dm_role))
-                return
-            self.mark_chat_busy(chat_key, actor_role=dm_role)
-            await self.client_ws.send_text(raw)
+            self._queue_dm(chat_key, raw, dm_role)
             return
 
         # Group message: smart pre-filter + per-group in-flight gate
@@ -2671,6 +2784,7 @@ class GuardBridge:
                 self.record_skipped(info)
                 return
             if repeat == "offer":
+                info["_repeat_offer"] = True
                 chain = self.repeat_chains[chat_key]
                 repeat_perm_ok = bot_permissions.is_allowed(
                     "repeat_follow", actor_role="autonomous", group_id=raw_gid, is_dm=False
@@ -2726,6 +2840,9 @@ class GuardBridge:
             if info["priority"] or info["soft_call"]:
                 # Someone is talking to the bot: lurking back-off no longer applies
                 self.ambient_gate.on_addressed(chat_key)
+
+            if self._append_group_burst(chat_key, raw, sender_role, info):
+                return
 
             if info["priority"]:
                 admin_exempt = self._is_admin_rate_exempt(sender_role, True, info)
@@ -2904,6 +3021,10 @@ class GuardBridge:
                 log(f"Dropped outbound message by plugin hook ({send_chat_key or action})")
                 await self.ack_dropped_send(echo)
                 return
+            # The first check saw only FOLLOW_REPEAT or an earlier plugin payload.
+            if is_blocked_outbound(obj):
+                await self.ack_dropped_send(echo)
+                return
         if action in SEND_ACTIONS and send_chat_key and _history_archive_enabled():
             post_params = obj.get("params") or {}
             if not is_permission_prompt(post_params):
@@ -2957,6 +3078,7 @@ class GuardBridge:
             and action in SEND_ACTIONS
             and send_chat_key
             and not was_repeat_follow
+            and send_chat_key not in self.burst_chats
             and not is_permission_prompt(obj.get("params") or {})
         ):
             first_obj, followups = split_outbound_for_bubbles(
@@ -2999,6 +3121,24 @@ class GuardBridge:
             if echo is not None:
                 self.forward_fallbacks.pop(str(echo), None)
 
+    async def _resume_pending(self):
+        # Only keep unsent work over short reconnects. Never replay completed turns.
+        gap = 0 if self.disconnected_at is None else time.monotonic() - self.disconnected_at
+        self.disconnected_at = None
+        if gap > BUSY_TTL_SECS:
+            self.pending_group_paced.clear()
+        for key, queue in list(self.priority_queues.items()):
+            ttl = DM_BUSY_TTL_SECS if key.startswith("dm:") else BUSY_TTL_SECS
+            if not queue or gap > ttl:
+                self.priority_queues.pop(key, None)
+                continue
+            await self.drain_next(key)
+        for key in list(self.pending_group_paced):
+            self.group_pace_tasks[key] = asyncio.create_task(self._run_group_paced_dispatch(key, 0))
+        for key, queue in self.deferred_group_msgs.items():
+            if queue:
+                self._schedule_deferred_flush(key, 0)
+
     async def handle_client_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
             cws = await asyncio.wait_for(ws_server_handshake(reader, writer), timeout=15.0)
@@ -3032,26 +3172,27 @@ class GuardBridge:
             await old_uws.close()
 
         old_tasks = [*self.release_tasks.values(), *self.group_pace_tasks.values(),
-                     *self.group_defer_tasks.values()]
+                     *self.group_defer_tasks.values(), *self.dm_retry_tasks.values(),
+                     *self.dm_pace_tasks.values()]
         for task in old_tasks:
             task.cancel()
         if old_tasks:
             await asyncio.gather(*old_tasks, return_exceptions=True)
         self.release_tasks.clear()
         self.group_pace_tasks.clear()
-        self.pending_group_paced.clear()
-        for chat_key, queue in self.deferred_group_msgs.items():
-            if queue:
-                self._schedule_deferred_flush(chat_key, 0)
+        self.dm_retry_tasks.clear()
+        self.dm_pace_tasks.clear()
+        self.burst_deadlines.clear()
+        self.burst_chats.clear()
         self.busy_chats.clear()
         self.active_turn_role.clear()
         self.awaiting_permission.clear()
-        self.priority_queues.clear()
         self.latest_ambient.clear()
         self.pending_send_echoes.clear()
         self.pending_outbound_archive.clear()
         self.active_send_counts.clear()
         self.forward_fallbacks.clear()
+        await self._resume_pending()
         log(f"Connected upstream to NapCat WS ({UPSTREAM_WS_URL})")
 
         async def pump_upstream():
@@ -3084,6 +3225,7 @@ class GuardBridge:
         await cws.close()
         await uws.close()
         if self.client_ws is cws:
+            self.disconnected_at = time.monotonic()
             self.client_ws = None
         if self.upstream_ws is uws:
             self.upstream_ws = None
@@ -3270,7 +3412,7 @@ async def _billing_scheduler_loop():
                 raise
             except Exception as exc:
                 log(f"Billing scheduler error: {exc}")
-            await asyncio.sleep(60.0)
+            await asyncio.sleep(15.0)
     except asyncio.CancelledError:
         return
 

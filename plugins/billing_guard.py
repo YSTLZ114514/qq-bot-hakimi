@@ -197,10 +197,12 @@ class BillingGuardPlugin(BotPlugin):
                             cfg = billing.load_config()
                             agy_st = f"已就绪（{info['agy_path']}）" if info.get("agy_available") else f"未就绪：{info.get('agy_reason')}"
                             auto_on = "已开启" if cfg.get("over_budget_action") == "switch_agy" else f"未开启（当前超额策略：{billing.ACTION_LABELS.get(cfg.get('over_budget_action'), cfg.get('over_budget_action'))}）"
+                            cap = billing.cumulative_switch_limit(cfg)
+                            label = f"累计达 {billing.format_usd(cap)}" if cap else "达到预算"
                             msg = (
                                 f"🤖 当前模型来源：{info.get('backend_label')}\n"
                                 f"• 本地 agy CLI：{agy_st}\n"
-                                f"• 达 $300 / 总预算自动切换 agy：{auto_on}\n"
+                                f"• {label} 自动切换 agy：{auto_on}\n"
                                 "💡 快捷指令：/切换agy（切本地 CLI）｜/切换api（切 Gemini/Vertex API）"
                             )
                             _napcat_post("/send_private_msg", {"user_id": int(target_uid), "message": msg})

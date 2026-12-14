@@ -129,7 +129,7 @@
    cd qq-bot-hakimi
    ```
 2. 准备本地补丁版 `cc-connect`（二选一）：
-   - **从 Releases 下载**：前往本仓库 [Releases](https://github.com/YSTLZ114514/qq-bot-hakimi/releases) 获取预编译懒人包（含编译好的 `.tools/cc-connect`）。
+   - **从 Releases 下载**：前往本仓库 [Releases](https://github.com/YSTLZ114514/qq-bot-hakimi/releases) 查看是否已有预编译懒人包。若暂无发布包，请按下方步骤自行构建。
    - **自行 1 分钟编译**（需要 Go 1.21+）：
      ```bash
      git clone https://github.com/chenhg5/cc-connect.git .tools/cc-connect-src
@@ -185,7 +185,8 @@ python3 bot_runner.py doctor
 
 - **Windows**：
   - 双击 **`一键启动全部.bat`**（自动拉起协议端 + 机器人后台 + Web 控制台），或分别双击 **`2-启动机器人(后台).bat`** 与 **`3-打开Web控制台.bat`**。
-  - 停止全部服务：双击 **`5-停止全部服务.bat`** 或 **`一键关闭全部.bat`**。
+  - 日常停用请双击 **`只停机器人-保留QQ在线.bat`**，会停止机器人和 Web 控制台，保留 SnowLuma 进程。下次双击 **`一键启动全部.bat`** 会复用现有协议端。`5-停止全部服务.bat` 同样只停止机器人和 Web 控制台。
+  - 如果也想退出本地协议端，请双击 **`一键关闭全部.bat`**。退出、关机或登录过期后，QQ 可能要求重新确认登录。
   - 排查问题看实时输出：双击 **`前台调试启动.bat`**。
 - **macOS / Linux**：
   ```bash
@@ -199,6 +200,12 @@ python3 bot_runner.py doctor
 > 更细分的系统部署说明见 [installer/windows/部署指南-Windows.md](./installer/windows/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-Windows.md) 与 [installer/macos/部署指南-macOS.md](./installer/macos/%E9%83%A8%E7%BD%B2%E6%8C%87%E5%8D%97-macOS.md)。
 
 ---
+
+### 连发合并与赠金切换
+
+- `GUARD_BURST_WAIT_SECS` 默认为 3.5 秒。私聊和群聊中，同一人短时间内连发会合成一轮，保留末条消息 ID。连发会延后处理，默认最多等 9 秒。填 0 可取消额外等待。群聊另有群级节流。已进入模型生成的上一轮不会被撤销。
+- 在「用量与计费」选择「自动切换 agy」并确认本地 CLI 已登录。系统按本地 Token 估算费用，日、月、总预算或赠金额度中先到的上限生效。配置的赠金截止日按本地日期当天开始生效。明确的 Vertex 支出上限错误也会触发切换。切换只重启机器人服务。
+- 例如 300 美元赠金此前已花 20 美元，若机器人从零开始计费，可把总预算设为 280 美元并保持初始已花为 0。此时应以总预算剩余额度为准，避免重复计入 20 美元。赠金余额估算未同步云端账单，其他项目开销和已发出的请求可能导致差异。
 
 ### 第 5 步：开箱推荐设置（全在 Web 控制台一键点选）
 

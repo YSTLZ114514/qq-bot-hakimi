@@ -575,6 +575,15 @@ class GeminiAcpServer:
 
         parts, plain_text = _acp_blocks_to_gemini_parts(blocks)
         low_cmd = plain_text.strip().lower()
+        import billing
+        actor_role, group_id, is_dm = _infer_turn_context(plain_text, st.cwd)
+        verdict = {}
+        if bot_plugins and bot_plugins.is_enabled("billing_guard"):
+            verdict = billing.evaluate_budget_guard(is_admin=_is_admin_cwd(st.cwd), is_group=not is_dm)
+            if verdict.get("should_pause") and (verdict.get("action") == "switch_agy" or
+                    bot_plugins.get_setting("billing_guard", "enforce_budget_pause", True)):
+                self.send_result(msg_id, {"stopReason": "cancelled"})
+                return
         if low_cmd.startswith("/compact") or low_cmd.startswith("/compress"):
             self.handle_compact(msg_id, st)
             return
@@ -588,29 +597,14 @@ class GeminiAcpServer:
 
         # Budget guard auto-downgrade (Tier 1 >=100% -> 3.8-flash; Tier 2 >=200% -> 3.5-flash-lite)
         cur_fallback = _fallback_model_for(cur_model)
-        try:
-            is_admin_cwd = _is_admin_cwd(cwd)
-            if not is_admin_cwd:
-                import billing as _billing_mod
-                verdict = _billing_mod.evaluate_budget_guard(is_admin=False, is_group=True)
-                forced = str(verdict.get("force_model") or "").strip()
-                tier = int(verdict.get("tier") or 0)
-                if forced and forced != cur_model:
-                    sys.stderr.write(
-                        f"[gemini-acp] session={sid} budget tier-{tier} downgrade {cur_model} -> {forced} "
-                        f"({verdict.get('reason')})\n"
-                    )
-                    sys.stderr.flush()
-                    cur_model = forced
-                if tier >= 2 and forced:
-                    # Keep fallback pinned to Flash-Lite too, and lower thinking effort for max savings
-                    cur_fallback = forced
-                    cur_level = "low"
-        except Exception:
-            pass
+        forced = str(verdict.get("force_model") or "").strip()
+        if forced:
+            cur_model = forced
+            cur_fallback = forced
+            if int(verdict.get("tier") or 0) >= 2:
+                cur_level = "low"
 
         sys_inst = _read_system_instruction(cwd)
-        actor_role, group_id, is_dm = _infer_turn_context(plain_text, cwd)
         enable_search = _should_enable_web_search(
             actor_role=actor_role,
             group_id=group_id,

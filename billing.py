@@ -1019,7 +1019,10 @@ def get_billing_summary(
     is_tier2 = is_over and tier2_pct > 0 and max_pct >= tier2_pct
     over_action = str(cfg["over_budget_action"])
 
+    switch_limit = cumulative_switch_limit(cfg) if over_action == "switch_agy" else 0
     budget_info = {
+        "switch_limit_usd": switch_limit,
+        "switch_remaining_usd": round(max(0, switch_limit - total_spent), 4) if switch_limit else None,
         "daily_budget_usd": daily_cap,
         "daily_budget_cny": round(daily_cap * float(cfg["usd_to_cny"]), 2),
         "monthly_budget_usd": monthly_cap,
@@ -1195,11 +1198,13 @@ def switch_llm_backend(
         }
 
     already = cur_eff == norm
-    bot_env.upsert_env_key("LLM_BACKEND", norm)
-
     now = int(time.time())
     with file_lock(BILLING_LOCK_PATH):
+        bot_env.upsert_env_key("LLM_BACKEND", norm)
         state = _load_state()
+        state.pop("auto_switch_attempt_ts", None)
+        if norm == "gemini_api":
+            state.pop("vertex_spend_cap", None)
         state["last_backend_switch"] = {
             "ts": now,
             "from": cur_eff,
@@ -1245,8 +1250,19 @@ def switch_llm_backend(
 
 def _get_spend_usd_cached(db_path: Optional[str] = None) -> tuple[float, float, float]:
     now = time.time()
+    # A different ACP process can record usage while a message waits in the queue.
+    path = token_usage._resolve_db_path(db_path)
+    def stamp(filename):
+        try:
+            st = os.stat(filename)
+            return st.st_mtime_ns, st.st_size
+        except OSError:
+            return None
+    fingerprint = (path, stamp(path), stamp(str(path) + "-wal"), stamp(BILLING_CONFIG_PATH),
+                   datetime.date.today())
     with _GUARD_LOCK:
-        if now - float(_GUARD_CACHE.get("ts") or 0.0) < _GUARD_CACHE_TTL:
+        if (_GUARD_CACHE.get("fingerprint") == fingerprint and
+                0 <= now - float(_GUARD_CACHE.get("ts") or 0.0) < _GUARD_CACHE_TTL):
             return (
                 float(_GUARD_CACHE["today_usd"]),
                 float(_GUARD_CACHE["month_usd"]),
@@ -1274,6 +1290,7 @@ def _get_spend_usd_cached(db_path: Optional[str] = None) -> tuple[float, float, 
             conn.close()
 
     with _GUARD_LOCK:
+        _GUARD_CACHE["fingerprint"] = fingerprint
         _GUARD_CACHE["ts"] = now
         _GUARD_CACHE["today_usd"] = today_usd
         _GUARD_CACHE["month_usd"] = month_usd
@@ -1284,6 +1301,53 @@ def _get_spend_usd_cached(db_path: Optional[str] = None) -> tuple[float, float, 
 def _get_today_month_usd_cached(db_path: Optional[str] = None) -> tuple[float, float]:
     t, m, _ = _get_spend_usd_cached(db_path=db_path)
     return t, m
+
+
+def cumulative_switch_limit(cfg):
+    """The first positive credit/total limit wins. Both use the same spend counter."""
+    limits = (float(cfg.get(k) or 0) for k in ("credit_total_usd", "total_budget_usd"))
+    return min((amount for amount in limits if amount > 0), default=0.0)
+
+
+def _credit_stop_reason(cfg, spent):
+    cap = float(cfg.get("credit_total_usd") or 0)
+    if cap > 0 and spent >= cap:
+        return f"本地估算累计花费 {format_usd(spent)} 已达赠金上限 {format_usd(cap)}"
+    expiry = str(cfg.get("credit_expires_at") or "").strip()
+    if cap > 0 and expiry:
+        try:
+            if datetime.date.today() >= datetime.date.fromisoformat(expiry):
+                return f"已到配置的赠金截止日 {expiry}"
+        except ValueError:
+            pass
+    return str(_load_state().get("vertex_spend_cap") or "")
+
+
+def record_vertex_spend_cap(code, error):
+    """Only a provider HTTP response may latch a spend cap, never generated text."""
+    import bot_plugins
+    if (code != 403 or "spend cap breached" not in str(error).lower()
+            or not bot_plugins.is_enabled("billing_guard")
+            or load_config()["over_budget_action"] != "switch_agy"):
+        return False
+    with file_lock(BILLING_LOCK_PATH):
+        if _current_backend_mode()[0] == "agy":
+            return False
+        state = _load_state()
+        state["vertex_spend_cap"] = "Vertex AI 返回支出上限错误 (HTTP 403)"
+        _save_state(state)
+    return True
+
+
+def api_switch_pending():
+    """Stop new paid calls, including background work, until the scheduler switches."""
+    import bot_plugins
+    mode, raw = _current_backend_mode()
+    if mode == "agy" and raw != "auto":
+        return True  # Old API workers can outlive the bot.env update.
+    if load_config()["over_budget_action"] != "switch_agy" or not bot_plugins.is_enabled("billing_guard"):
+        return False
+    return evaluate_budget_guard(is_admin=False, is_group=False)["should_pause"]
 
 
 def evaluate_budget_guard(
@@ -1299,7 +1363,6 @@ def evaluate_budget_guard(
     daily_cap = float(cfg["daily_budget_usd"])
     monthly_cap = float(cfg["monthly_budget_usd"])
     total_cap = float(cfg.get("total_budget_usd") or 0.0)
-    credit_cap = float(cfg.get("credit_total_usd") or 0.0)
     action = str(cfg["over_budget_action"])
     cur_backend, _ = _current_backend_mode()
 
@@ -1317,7 +1380,7 @@ def evaluate_budget_guard(
             "total_usd": 0.0,
         }
 
-    check_credit_cap = action == "switch_agy" and credit_cap > 0
+    check_credit_cap = action == "switch_agy"
     if daily_cap <= 0 and monthly_cap <= 0 and total_cap <= 0 and not check_credit_cap:
         return {
             "over_budget": False,
@@ -1340,7 +1403,7 @@ def evaluate_budget_guard(
     over_daily = daily_cap > 0 and today_usd >= daily_cap
     over_monthly = monthly_cap > 0 and month_usd >= monthly_cap
     over_total = total_cap > 0 and total_usd >= total_cap
-    over_credit = check_credit_cap and total_usd >= credit_cap
+    over_credit = _credit_stop_reason(cfg, total_usd) if check_credit_cap else ""
 
     if not over_daily and not over_monthly and not over_total and not over_credit:
         return {
@@ -1365,8 +1428,8 @@ def evaluate_budget_guard(
         reasons.append(f"本月花费 {format_usd(month_usd)} 已达月上限 {format_usd(monthly_cap)} ({monthly_pct:.0f}%)")
     if over_total:
         reasons.append(f"累计花费 {format_usd(total_usd)} 已达总上限 {format_usd(total_cap)} ({total_pct:.0f}%)")
-    if over_credit and not over_total:
-        reasons.append(f"累计花费 {format_usd(total_usd)} 已用尽试用金上限 {format_usd(credit_cap)}")
+    if over_credit:
+        reasons.append(over_credit)
     reason = "；".join(reasons)
 
     should_pause = False
@@ -1445,10 +1508,14 @@ def format_qq_billing_report(
         exp_part = f"，{credit['expires_at']} 到期"
         if credit["days_left"] is not None:
             exp_part += f"（剩 {credit['days_left']} 天）"
-    lines.append(
-        f"• 试用金余额：{format_usd(credit['remaining_usd'])} / {format_usd(credit['total_usd'])}"
-        f"（约 {format_cny(credit['remaining_cny'])}，已用 {credit['used_pct']:.1f}%{exp_part}）"
-    )
+    if budget.get("switch_limit_usd"):
+        lines.append(f"• 距累计切换上限还剩约 {format_usd(budget['switch_remaining_usd'])}"
+                     f"（上限 {format_usd(budget['switch_limit_usd'])}{exp_part}）")
+    else:
+        lines.append(
+            f"• 试用金估算余额：{format_usd(credit['remaining_usd'])} / {format_usd(credit['total_usd'])}"
+            f"（约 {format_cny(credit['remaining_cny'])}，已用 {credit['used_pct']:.1f}%{exp_part}）"
+        )
 
     # Budget line
     b_parts = []
@@ -1674,25 +1741,20 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
         if str(cfg.get("over_budget_action")) == "switch_agy" and cur_backend != "agy":
             today_usd, month_usd, all_time_usd = _get_spend_usd_cached()
             total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
-            credit_cap = float(cfg.get("credit_total_usd") or 0.0)
-            hit_reason = ""
-            if total_cap > 0 and total_usd >= total_cap:
-                hit_reason = f"累计花费 {format_usd(total_usd)} 已达总预算上限 {format_usd(total_cap)}"
-            elif credit_cap > 0 and total_usd >= credit_cap:
-                hit_reason = f"累计花费 {format_usd(total_usd)} 已用尽试用金上限 {format_usd(credit_cap)}"
-            elif daily_cap > 0 and today_usd >= daily_cap:
-                hit_reason = f"今日花费 {format_usd(today_usd)} 已达日预算上限 {format_usd(daily_cap)}"
-            elif monthly_cap > 0 and month_usd >= monthly_cap:
-                hit_reason = f"本月花费 {format_usd(month_usd)} 已达月预算上限 {format_usd(monthly_cap)}"
-            if hit_reason:
-                sw_key = f"{today_key}:{total_cap:.2f}:{credit_cap:.2f}"
-                # Reserve this attempt across processes. A failed or interrupted switch
-                # becomes eligible again after the short retry interval.
-                last_attempt = float(state.get("auto_switch_attempt_ts") or 0)
-                if alerts_sent.get("auto_switch_confirmed") != sw_key and not 0 <= now - last_attempt < 300:
-                    state["auto_switch_attempt_ts"] = now
-                    state_dirty = True
-                    pending_switch_reason = hit_reason
+            hit_reason = _credit_stop_reason(cfg, total_usd)
+            if not hit_reason:
+                for amount, cap, label in ((total_usd, total_cap, "总"), (today_usd, daily_cap, "日"),
+                                           (month_usd, monthly_cap, "月")):
+                    if cap > 0 and amount >= cap:
+                        hit_reason = f"{label}预算已达上限 {format_usd(cap)}"
+                        break
+            # Reserve across processes, but allow a manual switch back to API to
+            # be checked again on the same day. Successful switches clear the lease.
+            last_attempt = float(state.get("auto_switch_attempt_ts") or 0)
+            if hit_reason and not (last_attempt and 0 <= now - last_attempt < 300):
+                state["auto_switch_attempt_ts"] = now
+                state_dirty = True
+                pending_switch_reason = hit_reason
 
         # 2. Scheduled daily report
         if bool(cfg.get("daily_report_enabled")):
@@ -1721,16 +1783,12 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
             trigger_restart=True,
         )
         if sw_res.get("ok"):
-            with file_lock(BILLING_LOCK_PATH):
-                state = _load_state()
-                state.setdefault("alerts_sent", {})["auto_switch_confirmed"] = sw_key
-                _save_state(state)
             actions_taken.append("auto_switch_agy")
         else:
             send_admin_billing_dm(
                 napcat_call,
                 f"⚠️ {pending_switch_reason}，尝试自动切换 Antigravity CLI (agy) 失败：{sw_res.get('error')}\n"
-                "• 已自动暂停非管理员消息止损，安装并登录 agy CLI 后发 /切换agy 即可无缝续跑。",
+                "• 已暂停新的 API 请求，5 分钟后自动重试切换，安装并登录 agy CLI 后发 /切换agy 即可无缝续跑。",
             )
             actions_taken.append("auto_switch_agy_failed")
 

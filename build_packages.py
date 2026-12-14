@@ -628,6 +628,7 @@ def _stage_windows(stage_root, win_bin):
         "0-登录Google云凭证(ADC).bat",
         "一键启动全部.bat",
         "一键关闭全部.bat",
+        "只停机器人-保留QQ在线.bat",
         "scripts_oneclick_start.ps1",
         "scripts_oneclick_stop.ps1",
         "login_vertex_adc.ps1",

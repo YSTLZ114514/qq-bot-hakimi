@@ -60,7 +60,7 @@ import bot_env  # noqa: E402,F401  (loads bot.env before any setting is read)
 import bot_permissions  # noqa: E402
 import bot_plugins  # noqa: E402
 import chat_history  # noqa: E402
-from file_lock import atomic_replace  # noqa: E402
+from file_lock import atomic_replace, file_lock  # noqa: E402
 import gemini_api_client  # noqa: E402
 import onebot_common  # noqa: E402
 import prompt_diet  # noqa: E402
@@ -267,7 +267,7 @@ BLOCKED_TOOL_REPLY = os.environ.get("BLOCKED_TOOL_REPLY", "这个不行").strip(
 # back as if it were the model's reply. Anchored at the start so a normal answer
 # that merely mentions such an error is left alone.
 UPSTREAM_ERROR_RE = re.compile(
-    r"^\s*(?:⚠️\s*)?(?:"
+    r"^\s*(?:⚠[\ufe0e\ufe0f]?\s*)?(?:"
     r"The prompt could not be submitted"
     r"|The prompt contains sensitive words"
     r"|An? (?:internal|unexpected|unknown) error (?:has )?occurred"
@@ -290,7 +290,7 @@ UPSTREAM_ERROR_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_AGENT_EXEC_ERROR_RE = re.compile(r"^\s*(?:⚠️\s*)?agent executor error\s*:", re.IGNORECASE)
+_AGENT_EXEC_ERROR_RE = re.compile(r"^\s*(?:⚠[\ufe0e\ufe0f]?\s*)?agent executor error\s*:", re.IGNORECASE)
 CJK_CHAR_RE = re.compile(r"[一-鿿]")
 
 
@@ -322,38 +322,10 @@ def _notify_admin_api_error_once(err_text, group_id=""):
     snippet = str(err_text or "").strip().replace("\r", " ")
     if "Spend cap breached" in snippet:
         err_key = "spend_cap_403"
-        auto_switched = False
-        try:
-            import billing as _billing_mod
-            b_cfg = _billing_mod.load_config()
-            if str(b_cfg.get("over_budget_action") or "") == "switch_agy":
-                b_info = _billing_mod.get_backend_info()
-                if not b_info.get("is_using_agy"):
-                    auto_switched = True
-                    def _do_auto_switch_agy():
-                        try:
-                            def _napcat_3tuple(endpoint, payload, timeout=6.0):
-                                return onebot_common.napcat_api_post(
-                                    NAPCAT_HTTP_URL, NAPCAT_TOKEN, endpoint, payload, timeout=timeout
-                                )
-                            res = _billing_mod.switch_llm_backend(
-                                "agy",
-                                reason="Google Cloud Vertex AI 触发 Spend cap breached (HTTP 403)",
-                                napcat_call=_napcat_3tuple,
-                                trigger_restart=True,
-                            )
-                            if not res.get("ok"):
-                                _billing_mod.send_admin_billing_dm(
-                                    _napcat_3tuple,
-                                    f"🚨 Vertex AI 触发 Spend cap breached (HTTP 403)，尝试自动切换 agy CLI 失败：{res.get('error')}\n"
-                                    "• 请安装并登录 Antigravity CLI (agy) 后发 /切换agy，或在 GCP 控制台提高 Spend Cap。",
-                                )
-                        except Exception as exc:
-                            sys.stderr.write(f"[agy-wrapper] auto switch agy failed: {exc}\n")
-                    threading.Thread(target=_do_auto_switch_agy, daemon=True).start()
-        except Exception:
-            pass
-        if auto_switched:
+        # The API client records actual HTTP 403 responses. Only the scheduler
+        # switches backends, so concurrent sessions cannot trigger duplicate restarts.
+        import billing
+        if billing._load_state().get("vertex_spend_cap") and billing.api_switch_pending():
             return
         friendly = (
             "🚨 Google Cloud Vertex AI 触发了【支出上限（Spend cap breached, HTTP 403）】！\n"
@@ -386,29 +358,41 @@ def _notify_admin_api_error_once(err_text, group_id=""):
             f"详情：{snippet[:260]}"
         )
 
-    now = time.time()
-    try:
-        state = {}
-        if os.path.isfile(_API_ERR_ALERT_FILE):
-            with open(_API_ERR_ALERT_FILE, "r", encoding="utf-8") as fh:
-                raw_st = json.load(fh)
-            if isinstance(raw_st, dict):
-                state = raw_st
-        last_ts = float(state.get(err_key) or 0.0)
-        if now - last_ts < _API_ERR_ALERT_COOLDOWN_SECS:
-            return
-        state[err_key] = now
-        os.makedirs(os.path.dirname(_API_ERR_ALERT_FILE), exist_ok=True)
-        bot_env.atomic_write_text(_API_ERR_ALERT_FILE, json.dumps(state, ensure_ascii=False))
-    except Exception:
-        pass
+    def read_state():
+        try:
+            with open(_API_ERR_ALERT_FILE, encoding="utf-8") as fh:
+                state = json.load(fh)
+            return state if isinstance(state, dict) else {}
+        except (FileNotFoundError, ValueError):
+            return {}
 
-    for adm in ADMIN_QQ_IDS:
-        if str(adm).isdigit():
-            try:
-                napcat_post("/send_private_msg", {"user_id": int(adm), "message": friendly}, timeout=5.0)
-            except Exception:
-                pass
+    # Different chats run in separate processes. Serialize only the same kind of
+    # notification during delivery, and hold the shared state lock only for I/O.
+    try:
+        with file_lock(f"{_API_ERR_ALERT_FILE}.{err_key}.lock", timeout=0.5):
+            with file_lock(_API_ERR_ALERT_FILE + ".lock"):
+                last_ts = float(read_state().get(err_key) or 0.0)
+            if 0 <= time.time() - last_ts < _API_ERR_ALERT_COOLDOWN_SECS:
+                return
+            delivered = False
+            for adm in ADMIN_QQ_IDS:
+                if not str(adm).isdigit():
+                    continue
+                try:
+                    ok, _, _ = onebot_common.napcat_api_post(
+                        NAPCAT_HTTP_URL, NAPCAT_TOKEN, "/send_private_msg",
+                        {"user_id": int(adm), "message": friendly}, timeout=5.0,
+                    )
+                    delivered = delivered or ok
+                except Exception:
+                    continue
+            if delivered:
+                with file_lock(_API_ERR_ALERT_FILE + ".lock"):
+                    state = read_state()
+                    state[err_key] = time.time()
+                    bot_env.atomic_write_text(_API_ERR_ALERT_FILE, json.dumps(state, ensure_ascii=False))
+    except (OSError, ValueError, TypeError) as exc:
+        sys.stderr.write(f"[agy-wrapper] alert state unavailable: {type(exc).__name__}\n")
 
 
 # What a group / ordinary DM gets instead (lurking turns just stay silent)
@@ -3221,6 +3205,8 @@ def main():
             else None
         )
 
+        if not is_deferred_batch and "\n" in clean_body.strip() and not is_task:
+            extra_sections.append("同一个人连发的几句要连起来理解，结合最后一句的补充或转折自然回一次。不要逐条引用或挨句回答。")
         display_body = neutralize_fake_tags(clean_body)
         if not display_body and (image_blocks or has_current_images):
             display_body = "[发送了图片/表情包]"
@@ -3835,6 +3821,8 @@ def main():
                             matched_turn = cur_turn
                             raw_turn_text = "".join(matched_turn["chunks"]).strip()
                     if matched_turn is not None:
+                        if isinstance(obj.get("result"), dict) and obj["result"].get("stopReason") == "cancelled":
+                            matched_turn["cancelled"] = True
                         hist_directives = (
                             chat_history.extract_history_directives(raw_turn_text)
                             if (

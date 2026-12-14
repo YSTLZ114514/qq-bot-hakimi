@@ -678,6 +678,11 @@ def generate_content(
         }
     """
     t0 = time.monotonic()
+    import billing
+    if api_key is None and billing.api_switch_pending():
+        return {"ok": False, "text": "", "model": model or get_primary_model(), "usage": {},
+                "duration_ms": 0, "finish_reason": "BUDGET", "status_code": 0,
+                "error": "已暂停 API 请求，等待切换 agy"}
     api_mode = get_api_mode()
     key = (api_key if api_key is not None else get_api_key()).strip()
     bearer_token = ""
@@ -853,6 +858,8 @@ def generate_content(
 
         last_code = code
         last_err = err
+        if api_mode == "vertex" and api_key is None and billing.record_vertex_spend_cap(code, err):
+            break
         if idx + 1 < len(model_chain) and (code in _RETRYABLE_HTTP_CODES or code == 0):
             if code == 429 and cur_model == primary:
                 _MODEL_429_COOLDOWN_UNTIL[cur_model] = time.monotonic() + _MODEL_429_COOLDOWN_SECS

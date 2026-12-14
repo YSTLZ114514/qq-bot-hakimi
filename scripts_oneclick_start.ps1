@@ -34,9 +34,18 @@ Write-Host '  哈基米 QQ 机器人 一键启动 (OneBot + Bot + WebUI)' -Foreg
 Write-Host '========================================================' -ForegroundColor Cyan
 Write-Host ''
 
+# SnowLuma may already be running while it waits for the user to sign in.
+$clientRunning = $false
+if ($OneBotDir) {
+    $clientExe = Join-Path $OneBotDir 'node.exe'
+    $clientRunning = [bool](Get-Process -Name node -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $clientExe })
+}
+
 # 1. 启动本地 OneBot v11 协议端 (如在 bot.env 配置了 ONEBOT_CLIENT_DIR)
 if ((Test-LocalPort 3000) -and (Test-LocalPort 3001)) {
     Write-Host '[1/4] OneBot v11 协议端已在运行中，跳过启动。' -ForegroundColor Green
+} elseif ($clientRunning) {
+    Write-Host '[1/4] 本地协议端已启动，等待 OneBot 连接。若未登录，请在现有协议端完成登录。' -ForegroundColor Yellow
 } elseif ($OneBotDir -and (Test-Path (Join-Path $OneBotDir 'node.exe')) -and (Test-Path (Join-Path $OneBotDir 'index.mjs'))) {
     Write-Host "[1/4] 正在后台启动本地协议端 ($OneBotDir)..." -ForegroundColor Yellow
     Start-Process -FilePath (Join-Path $OneBotDir 'node.exe') -ArgumentList 'index.mjs' -WorkingDirectory $OneBotDir -WindowStyle Minimized
@@ -73,7 +82,7 @@ Write-Host ''
 if ($startBgCode -ne 0 -or $webuiCode -ne 0) {
     Write-Host '========================================================' -ForegroundColor Red
     Write-Host "  启动过程中发生异常 (start-bg=$startBgCode, webui=$webuiCode)" -ForegroundColor Red
-    Write-Host '  请查看上方日志或运行 6-查看运行状态与诊断.bat 排查。' -ForegroundColor Yellow
+    Write-Host '  请查看上方日志或运行 6-环境体检(Doctor).bat 排查。' -ForegroundColor Yellow
     Write-Host '========================================================' -ForegroundColor Red
     Read-Host '按回车键关闭窗口'
     exit 1

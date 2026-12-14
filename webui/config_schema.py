@@ -538,6 +538,13 @@ CONFIG_SCHEMA = [
                 "desc": "ws-guard 网关层限制全群每小时最多派发回复条数（0 = 不限），防止热群疯狂消耗额度。",
             },
             {
+                "key": "GUARD_BURST_WAIT_SECS",
+                "label": "同一人连发合并等待",
+                "type": "number", "default": "3.5", "min": 0, "max": 10, "step": 0.5,
+                "unit": "秒", "restart": "ws-guard",
+                "desc": "私聊和群聊中等对方说完再一起回。连发时重新计时，默认最多等 9 秒。0 关闭额外等待。",
+            },
+            {
                 "key": "GUARD_GROUP_PACE_MIN_SECS",
                 "label": "群聊连续回复最小节流延迟",
                 "type": "number",

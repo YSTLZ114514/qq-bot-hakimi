@@ -26,6 +26,8 @@ Solves cc-connect v1.5.3 busy-queue deadlock & group spam when `require_mention 
    Other messages in the chain aren't dispatched at all.
 """
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import collections
@@ -632,6 +634,12 @@ BLOCKED_OUTBOUND_PATTERNS = (
     "上一个请求仍在处理中",
     "上一個請求仍在處理中",
     "Previous request still processing",
+    "不是 cc-connect 命令",
+    "不是 cc-connect 指令",
+    "is not a cc-connect command",
+    "已转发给 Agent 处理",
+    "已轉發給 Agent 處理",
+    "Forwarded to Agent",
 )
 
 # Belt-and-suspenders filter for cc-connect's idle auto-reset notices
@@ -659,6 +667,15 @@ _UPSTREAM_LEAK_OUTBOUND_RE = re.compile(
     r"agent executor error\s*:"
     r"|A response attempt was discarded\b"
     r"|Output retries exhausted after \d+ attempts\b"
+    r"|(?:Account )?Verification Required\b"
+    r"|Authentication Required\b"
+    r"|UNAUTHENTICATED\b"
+    r"|PERMISSION_DENIED\b"
+    r"|RESOURCE_EXHAUSTED\b"
+    r"|Quota exceeded\b"
+    r"|Rate limit exceeded\b"
+    r"|Too Many Requests\b"
+    r"|Service Unavailable\b"
     r")",
     re.IGNORECASE,
 )
@@ -1100,6 +1117,45 @@ def api_response_ok(obj: dict) -> bool:
     except (TypeError, ValueError):
         retcode = -1
     return retcode == 0 and str(obj.get("status", "ok")).lower() != "failed"
+
+
+def _defang_non_admin_slash_command(obj: dict, raw: str) -> tuple[dict, str]:
+    """Replace leading ASCII '/' in a non-admin message with full-width '／' so
+    cc-connect never invokes its slash-command parser or emits unknown-command notices."""
+    if not isinstance(obj, dict):
+        return obj, raw
+    new_obj = copy.deepcopy(obj)
+    changed = False
+    msg = new_obj.get("message")
+    if isinstance(msg, list):
+        for seg in msg:
+            if not isinstance(seg, dict):
+                continue
+            if seg.get("type") == "text":
+                data = seg.get("data") or {}
+                txt = str(data.get("text") or "")
+                stripped = txt.lstrip()
+                if stripped.startswith("/"):
+                    lead_ws = txt[: len(txt) - len(stripped)]
+                    data["text"] = lead_ws + "／" + stripped[1:]
+                    seg["data"] = data
+                    changed = True
+                if stripped:
+                    break
+    elif isinstance(msg, str):
+        m = re.match(r"^((?:\s|\[CQ:[^\]]+\])*)/", msg)
+        if m:
+            new_obj["message"] = m.group(1) + "／" + msg[m.end() :]
+            changed = True
+    rm = new_obj.get("raw_message")
+    if isinstance(rm, str):
+        m_rm = re.match(r"^((?:\s|\[CQ:[^\]]+\])*)/", rm)
+        if m_rm:
+            new_obj["raw_message"] = m_rm.group(1) + "／" + rm[m_rm.end() :]
+            changed = True
+    if not changed:
+        return obj, raw
+    return new_obj, json.dumps(new_obj, ensure_ascii=False)
 
 
 def normalize_inbound_mface(obj: dict, raw: str) -> str:
@@ -1717,7 +1773,7 @@ class GuardBridge:
 
     def mark_chat_busy(self, chat_key: str, actor_role: str = "member"):
         prev_rel = self.release_tasks.pop(chat_key, None)
-        if prev_rel and not prev_rel.done():
+        if prev_rel and not prev_rel.done() and prev_rel is not asyncio.current_task():
             prev_rel.cancel()
         self.busy_chats[chat_key] = time.time()
         self.active_turn_role[chat_key] = actor_role
@@ -1905,6 +1961,18 @@ class GuardBridge:
         ok, _, _ = self.group_rate_status(chat_key)
         return ok
 
+    def _is_admin_rate_exempt(self, role: str, is_priority: bool, info=None) -> bool:
+        """Owner/admin explicit @/reply/name-call (or admin-always priority) bypasses global group rate caps."""
+        if not is_priority:
+            return False
+        if role == "admin":
+            return True
+        if isinstance(info, dict):
+            uid = str(info.get("user_id") or "").strip()
+            if uid and uid in ADMIN_QQ_IDS:
+                return True
+        return False
+
     def group_rate_record(self):
         now = time.monotonic()
         cutoff_min = now - 60.0
@@ -1915,6 +1983,7 @@ class GuardBridge:
             self.group_dispatch_hour_timestamps.popleft()
         self.group_dispatch_timestamps.append(now)
         self.group_dispatch_hour_timestamps.append(now)
+        return now
 
     def _build_deferred_batch_raw(self, items: list) -> tuple[str, str]:
         """Combine deferred group messages into ONE bundled OneBot v11 event for the AI."""
@@ -1962,19 +2031,42 @@ class GuardBridge:
             pass
         return last_raw, last_role
 
-    def _merge_deferred_into_raw(self, chat_key: str, raw: str, role: str, is_priority: bool, info: dict) -> tuple[str, str]:
-        """If `chat_key` has deferred messages waiting, merge them together with the new message."""
-        dq = self.deferred_group_msgs.get(chat_key)
-        if not dq:
-            return raw, role
-        items = list(dq)
-        dq.clear()
-        items.append((raw, role, is_priority, info, time.time()))
-        t = self.group_defer_tasks.pop(chat_key, None)
-        if t and not t.done() and t is not asyncio.current_task():
-            t.cancel()
-        log(f"Merged {len(items) - 1} deferred msg(s) with incoming msg in {chat_key}")
-        return self._build_deferred_batch_raw(items)
+    async def _send_group_dispatch(self, chat_key, item=None, *, admin_exempt=False):
+        """Commit the deferred snapshot after the socket write completes."""
+        dq = self.deferred_group_msgs[chat_key]
+        merge = not admin_exempt or self.group_rate_allow(chat_key)
+        pending = list(dq) if merge else []
+        if item is None or pending:
+            batch = pending + ([item] if item is not None else [])
+            raw, role = self._build_deferred_batch_raw(batch)
+        else:
+            raw, role = item[:2]
+
+        # Reserve before awaiting so simultaneous groups respect the same rate cap.
+        slot = None if admin_exempt else self.group_rate_record()
+        self.mark_chat_busy(chat_key, actor_role=role)
+        sent = False
+        try:
+            await self.client_ws.send_text(raw)
+            sent = True
+        except Exception as exc:
+            log(f"Group dispatch failed in {chat_key}; queued for retry: {exc}")
+        finally:
+            if not sent:
+                if item is not None:
+                    dq.append(item)
+                for window in (self.group_dispatch_timestamps, self.group_dispatch_hour_timestamps):
+                    if slot is not None and slot in window:
+                        window.remove(slot)
+                self.busy_chats.pop(chat_key, None)
+                self.active_turn_role.pop(chat_key, None)
+                self._schedule_deferred_flush(chat_key, 3.0)
+        if sent:
+            # A full deque may have evicted some old entries during the write.
+            for entry in pending:
+                if dq and dq[0] is entry:
+                    dq.popleft()
+        return sent
 
     def _merge_queued_dm_items(self, chat_key: str, items: list) -> tuple[str, str]:
         """Coalesce multiple queued DM messages received while busy into one OneBot v11 event."""
@@ -2062,9 +2154,11 @@ class GuardBridge:
             f"Group rate limit reached ({reason}); deferred msg in {chat_key} "
             f"(buffered={len(dq)}, retry in ~{wait_secs:.0f}s)"
         )
+        self._schedule_deferred_flush(chat_key, max(1.0, float(wait_secs) + 0.5))
+
+    def _schedule_deferred_flush(self, chat_key, delay):
         existing_task = self.group_defer_tasks.get(chat_key)
         if existing_task is None or existing_task.done():
-            delay = max(1.0, float(wait_secs) + 0.5)
             self.group_defer_tasks[chat_key] = asyncio.create_task(
                 self._run_deferred_flush(chat_key, delay)
             )
@@ -2087,17 +2181,8 @@ class GuardBridge:
                     await asyncio.sleep(max(1.0, wait_secs + 0.5))
                     continue
 
-                items = list(dq)
-                dq.clear()
-                bundled_raw, bundled_role = self._build_deferred_batch_raw(items)
-                self.group_rate_record()
-                self.mark_chat_busy(chat_key, actor_role=bundled_role)
-                log(f"Flushing {len(items)} deferred group msg(s) as 1 batch in {chat_key}")
-                try:
-                    await self.client_ws.send_text(bundled_raw)
-                except Exception:
-                    self.busy_chats.pop(chat_key, None)
-                return
+                if not await self._send_group_dispatch(chat_key):
+                    await asyncio.sleep(3.0)
         except asyncio.CancelledError:
             return
         finally:
@@ -2124,12 +2209,14 @@ class GuardBridge:
         info: dict,
     ):
         """Delay & coalesce group messages by 4~5.5s before waking AI; defer to batch when rate-limited."""
-        allowed, wait_secs, reason = self.group_rate_status(chat_key)
-        if not allowed:
-            self.defer_group_message(chat_key, raw, role, is_priority, info, wait_secs, reason)
-            return
+        admin_exempt = self._is_admin_rate_exempt(role, is_priority, info)
+        if not admin_exempt:
+            allowed, wait_secs, reason = self.group_rate_status(chat_key)
+            if not allowed:
+                self.defer_group_message(chat_key, raw, role, is_priority, info, wait_secs, reason)
+                return
 
-        delay = self._next_group_pace_delay()
+        delay = 0.0 if (admin_exempt and not self.group_rate_allow(chat_key)) else self._next_group_pace_delay()
         if delay <= 0.0:
             if self.is_chat_busy(chat_key):
                 if is_priority:
@@ -2146,18 +2233,19 @@ class GuardBridge:
                 if not _ambient_listen_enabled() or not self.ambient_allow(chat_key, info, commit=True):
                     self.record_skipped(info)
                     return
-            raw, role = self._merge_deferred_into_raw(chat_key, raw, role, is_priority, info)
-            self.group_rate_record()
-            self.mark_chat_busy(chat_key, actor_role=role)
-            await self.client_ws.send_text(raw)
+            item = (raw, role, is_priority, info, time.time())
+            await self._send_group_dispatch(chat_key, item, admin_exempt=admin_exempt)
             return
 
         existing = self.pending_group_paced.get(chat_key)
         task = self.group_pace_tasks.get(chat_key)
         if existing is not None and task is not None and not task.done():
             ex_priority = bool(existing[2])
-            if ex_priority and not is_priority:
-                # Never let ambient chatter overwrite a pending @/reply/name call
+            ex_admin_exempt = self._is_admin_rate_exempt(
+                existing[1], ex_priority, existing[4] if isinstance(existing[4], dict) else None
+            )
+            if (ex_admin_exempt and not admin_exempt) or (ex_priority and not is_priority):
+                # Never let ambient/member chatter overwrite a pending admin or @/reply/name call
                 self.record_skipped(info)
                 return
             # Coalesce burst into the latest message (saving LLM calls!)
@@ -2192,23 +2280,21 @@ class GuardBridge:
                     self.latest_ambient[chat_key] = (raw, False, time.time(), info)
                 return
 
-            allowed, wait_secs, reason = self.group_rate_status(chat_key)
-            if not allowed:
-                self.defer_group_message(chat_key, raw, role, is_priority, info, wait_secs, reason)
-                return
+            admin_exempt = self._is_admin_rate_exempt(role, is_priority, info)
+            rate_ok_now = self.group_rate_allow(chat_key)
+            if not admin_exempt and not rate_ok_now:
+                allowed, wait_secs, reason = self.group_rate_status(chat_key)
+                if not allowed:
+                    self.defer_group_message(chat_key, raw, role, is_priority, info, wait_secs, reason)
+                    return
 
             if not is_priority and not is_soft:
                 if not _ambient_listen_enabled() or not self.ambient_allow(chat_key, info):
                     self.record_skipped(info)
                     return
 
-            raw, role = self._merge_deferred_into_raw(chat_key, raw, role, is_priority, info)
-            self.group_rate_record()
-            self.mark_chat_busy(chat_key, actor_role=role)
-            try:
-                await self.client_ws.send_text(raw)
-            except Exception:
-                self.busy_chats.pop(chat_key, None)
+            item = (raw, role, is_priority, info, time.time())
+            await self._send_group_dispatch(chat_key, item, admin_exempt=admin_exempt)
         except asyncio.CancelledError:
             return
         finally:
@@ -2298,26 +2384,23 @@ class GuardBridge:
                 role = "autonomous"
             if chat_key.startswith("g:"):
                 _maybe_reload_live_guard_flags()
+                info_dict = soft_info if isinstance(soft_info, dict) else {}
+                admin_exempt = self._is_admin_rate_exempt(role, not is_soft_queued, info_dict)
                 allowed, wait_secs, reason = self.group_rate_status(chat_key)
-                if not allowed:
+                if not allowed and not admin_exempt:
                     self.defer_group_message(
                         chat_key,
                         raw,
                         role,
                         not is_soft_queued,
-                        soft_info if isinstance(soft_info, dict) else {},
+                        info_dict,
                         wait_secs,
                         reason,
                     )
                     continue
-                raw, role = self._merge_deferred_into_raw(
-                    chat_key,
-                    raw,
-                    role,
-                    not is_soft_queued,
-                    soft_info if isinstance(soft_info, dict) else {},
-                )
-                self.group_rate_record()
+                item = (raw, role, not is_soft_queued, info_dict, time.time())
+                await self._send_group_dispatch(chat_key, item, admin_exempt=admin_exempt)
+                return
             self.mark_chat_busy(chat_key, actor_role=role)
             try:
                 await self.client_ws.send_text(raw)
@@ -2352,8 +2435,9 @@ class GuardBridge:
                 if not allowed:
                     self.defer_group_message(chat_key, raw, amb_role, False, info, wait_secs, reason)
                     return
-                raw, amb_role = self._merge_deferred_into_raw(chat_key, raw, amb_role, False, info)
-                self.group_rate_record()
+                item = (raw, amb_role, False, info, time.time())
+                await self._send_group_dispatch(chat_key, item)
+                return
             self.mark_chat_busy(chat_key, actor_role=amb_role)
             try:
                 await self.client_ws.send_text(raw)
@@ -2493,12 +2577,14 @@ class GuardBridge:
                     ).start()
                     return
             if plain.startswith("/"):
-                cmd_word = plain.lower().split(None, 1)[0]
-                if cmd_word in ("/compact", "/compress"):
-                    dm_role = "admin" if uid in ADMIN_QQ_IDS else "member"
-                    self.mark_chat_busy(f"dm:{uid}", actor_role=dm_role)
-                await self.client_ws.send_text(raw)
-                return
+                if uid in ADMIN_QQ_IDS:
+                    cmd_word = plain.lower().split(None, 1)[0]
+                    if cmd_word in ("/compact", "/compress"):
+                        self.mark_chat_busy(f"dm:{uid}", actor_role="admin")
+                    await self.client_ws.send_text(raw)
+                    return
+                obj, raw = _defang_non_admin_slash_command(obj, raw)
+                plain = "／" + plain[1:]
             chat_key = f"dm:{uid}"
             dm_role = "admin" if uid in ADMIN_QQ_IDS else "member"
             if self.is_chat_busy(chat_key):
@@ -2566,14 +2652,16 @@ class GuardBridge:
             raw = normalize_inbound_mface(obj, raw)
 
             if info["plain_text"].startswith("/"):
-                # Slash commands are handled directly by cc-connect without agy-acp-wrapper,
-                # except /compact & /compress which trigger an agent compaction turn.
-                cmd_word = info["plain_text"].lower().split(None, 1)[0]
-                if cmd_word in ("/compact", "/compress"):
-                    cmd_role = "admin" if info["user_id"] in ADMIN_QQ_IDS else "member"
-                    self.mark_chat_busy(chat_key, actor_role=cmd_role)
-                await self.client_ws.send_text(raw)
-                return
+                # Only admins may invoke cc-connect slash commands directly.
+                # Non-admin '/' messages are defanged to full-width '／' and handled as normal chat.
+                if info["user_id"] in ADMIN_QQ_IDS:
+                    cmd_word = info["plain_text"].lower().split(None, 1)[0]
+                    if cmd_word in ("/compact", "/compress"):
+                        self.mark_chat_busy(chat_key, actor_role="admin")
+                    await self.client_ws.send_text(raw)
+                    return
+                obj, raw = _defang_non_admin_slash_command(obj, raw)
+                info["plain_text"] = "／" + info["plain_text"][1:]
 
             if repeat == "skip" and not (
                 info["user_id"] in ADMIN_QQ_IDS
@@ -2640,10 +2728,12 @@ class GuardBridge:
                 self.ambient_gate.on_addressed(chat_key)
 
             if info["priority"]:
-                allowed, wait_secs, reason = self.group_rate_status(chat_key)
-                if not allowed:
-                    self.defer_group_message(chat_key, raw, sender_role, True, info, wait_secs, reason)
-                    return
+                admin_exempt = self._is_admin_rate_exempt(sender_role, True, info)
+                if not admin_exempt:
+                    allowed, wait_secs, reason = self.group_rate_status(chat_key)
+                    if not allowed:
+                        self.defer_group_message(chat_key, raw, sender_role, True, info, wait_secs, reason)
+                        return
                 if self.is_chat_busy(chat_key):
                     self._enqueue_group_priority(chat_key, (raw, sender_role, False, info), info)
                     return
@@ -2941,20 +3031,18 @@ class GuardBridge:
         if old_uws and not old_uws.closed:
             await old_uws.close()
 
-        for t in self.release_tasks.values():
-            if t and not t.done():
-                t.cancel()
+        old_tasks = [*self.release_tasks.values(), *self.group_pace_tasks.values(),
+                     *self.group_defer_tasks.values()]
+        for task in old_tasks:
+            task.cancel()
+        if old_tasks:
+            await asyncio.gather(*old_tasks, return_exceptions=True)
         self.release_tasks.clear()
-        for t in self.group_pace_tasks.values():
-            if t and not t.done():
-                t.cancel()
         self.group_pace_tasks.clear()
         self.pending_group_paced.clear()
-        for t in self.group_defer_tasks.values():
-            if t and not t.done():
-                t.cancel()
-        self.group_defer_tasks.clear()
-        self.deferred_group_msgs.clear()
+        for chat_key, queue in self.deferred_group_msgs.items():
+            if queue:
+                self._schedule_deferred_flush(chat_key, 0)
         self.busy_chats.clear()
         self.active_turn_role.clear()
         self.awaiting_permission.clear()

@@ -2960,7 +2960,7 @@ def get_meme_file(meme_id: str) -> Tuple[bytes, str, str]:
     return data, mime, fname
 
 
-def add_meme(payload: Dict[str, Any]) -> Dict[str, Any]:
+def add_meme(payload: Dict[str, Any], *, collection_source: str = "", collection_limit: int = 100) -> Dict[str, Any]:
     """Upload a new custom sticker into workspace/memes/agy-meme/, update index, and sync sandbox."""
     if not isinstance(payload, dict):
         raise StoreError("请求体必须是 JSON 对象", status_code=400)
@@ -2971,6 +2971,13 @@ def add_meme(payload: Dict[str, Any]) -> Dict[str, Any]:
     lock_path = MEME_INDEX_PATH + ".lock"
     with file_lock(lock_path, exclusive=True):
         entries = _read_meme_index_entries()
+        if collection_source:
+            collected = [e for e in entries if isinstance(e, dict) and e.get("collection_source")]
+            for entry in collected:
+                if entry["collection_source"] == collection_source:
+                    return {"item": _enrich_meme_entry(entry), "total": len(entries), "existing": True}
+            if len(collected) >= collection_limit:
+                raise StoreError("AI 收藏已达上限，可在表情包库删除旧图或调高插件上限")
         existing_ids = set()
         max_num = 0
         for e in entries:
@@ -3001,7 +3008,13 @@ def add_meme(payload: Dict[str, Any]) -> Dict[str, Any]:
             "filename": fname,
         }
         entries.append(new_entry)
-        _write_meme_index_entries(entries)
+        if collection_source:
+            new_entry["collection_source"] = collection_source
+        try:
+            _write_meme_index_entries(entries)
+        except Exception:
+            os.unlink(full_path)
+            raise
 
     _invalidate_meme_plugin_cache()
     synced, sync_err = _sync_sandbox_with_plugins()
@@ -3050,6 +3063,7 @@ def update_meme(meme_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             _atomic_write_bytes(new_path, new_img_bytes)
 
         updated_entry = {
+            **old_entry,
             "id": sid,
             "name": meta["name"],
             "emoji": meta["emoji"],
@@ -3058,6 +3072,8 @@ def update_meme(meme_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             "filename": final_fname,
         }
         entries[idx_found] = updated_entry
+        if new_img_bytes is not None:
+            updated_entry.pop("collection_source", None)
         _write_meme_index_entries(entries)
 
         if new_img_bytes is not None and old_fname and old_fname != final_fname:

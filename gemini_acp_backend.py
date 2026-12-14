@@ -360,6 +360,13 @@ class GeminiAcpServer:
     def send_result(self, msg_id: Any, result: dict[str, Any]) -> None:
         self.send({"jsonrpc": "2.0", "id": msg_id, "result": result})
 
+    def send_generation_result(self, msg_id, response, stop_reason="end_turn"):
+        self.send_result(msg_id, {
+            "stopReason": stop_reason,
+            "usage": response.get("usage") or {},
+            "_meta": {"actualModel": response.get("model") or ""},
+        })
+
     def send_error(self, msg_id: Any, code: int, message: str) -> None:
         self.send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}})
 
@@ -516,12 +523,15 @@ class GeminiAcpServer:
             enable_web_search=False,
             timeout=60.0,
         )
+        if st.cancel_event.is_set():
+            self.send_generation_result(msg_id, res, "cancelled")
+            return
         summary = (res.get("text") or "").strip() if res.get("ok") else ""
         if not summary:
             error = res.get("error") or "Gemini returned an empty summary"
             sys.stderr.write(f"[gemini-acp] compact failed: {error}\n")
             self.emit_text(sid, "上下文压缩失败，已保留原对话。")
-            self.send_result(msg_id, {"stopReason": "end_turn", "usage": res.get("usage") or {}})
+            self.send_generation_result(msg_id, res)
             return
         with st.lock:
             st.contents = [
@@ -532,7 +542,7 @@ class GeminiAcpServer:
             st.save()
         self.emit_usage(sid, st.last_used_tokens)
         self.emit_text(sid, "上下文已压缩")
-        self.send_result(msg_id, {"stopReason": "end_turn", "usage": res.get("usage") or {}})
+        self.send_generation_result(msg_id, res)
 
     def _run_prompt_worker(self, msg_id: Any, params: dict[str, Any]) -> None:
         try:
@@ -617,7 +627,7 @@ class GeminiAcpServer:
         )
 
         if st.cancel_event.is_set():
-            self.send_result(msg_id, {"stopReason": "cancelled"})
+            self.send_generation_result(msg_id, res, "cancelled")
             return
 
         if not res.get("ok"):
@@ -625,20 +635,12 @@ class GeminiAcpServer:
             sys.stderr.write(f"[gemini-acp] session={sid} API error: {err_text}\n")
             sys.stderr.flush()
             self.emit_text(sid, f"[Gemini API 错误] {err_text}")
-            self.send_result(msg_id, {"stopReason": "end_turn", "usage": res.get("usage") or {}})
+            self.send_generation_result(msg_id, res)
             return
 
         reply_text = (res.get("text") or "").strip()
         usage = res.get("usage") or {}
         actual_model = str(res.get("model") or cur_model)
-
-        if actual_model and actual_model != cur_model:
-            with st.lock:
-                opts = st.build_config_options()
-            for o in opts:
-                if o.get("id") == "model":
-                    o["currentValue"] = actual_model
-            self.emit_update(sid, {"sessionUpdate": "config_option_update", "configOptions": opts})
 
         used_ctx = int(usage.get("promptTokenCount") or 0) + int(usage.get("outputTokens") or 0)
         did_trim = False
@@ -664,13 +666,7 @@ class GeminiAcpServer:
             f"ms={res.get('duration_ms', 0)} reply_len={len(reply_text)}\n"
         )
         sys.stderr.flush()
-        self.send_result(
-            msg_id,
-            {
-                "stopReason": "end_turn",
-                "usage": usage,
-            },
-        )
+        self.send_generation_result(msg_id, res)
 
     def handle_cancel(self, params: dict[str, Any]) -> None:
         sid = str(params.get("sessionId") or "").strip()

@@ -276,6 +276,14 @@ UPSTREAM_ERROR_RE = re.compile(
     r"|agent executor error\s*:"
     r"|A response attempt was discarded\b"
     r"|Output retries exhausted\b"
+    r"|(?:Account )?Verification Required\b"
+    r"|Authentication Required\b"
+    r"|UNAUTHENTICATED\b"
+    r"|PERMISSION_DENIED\b"
+    r"|Quota exceeded\b"
+    r"|Rate limit exceeded\b"
+    r"|Too Many Requests\b"
+    r"|Service Unavailable\b"
     r"|(?:API )?Error\s*[:：]?\s*\d{3}\b"
     r"|\{\s*\"error\""
     r"|RESOURCE_EXHAUSTED"
@@ -351,6 +359,13 @@ def _notify_admin_api_error_once(err_text, group_id=""):
             "🚨 Google Cloud Vertex AI 触发了【支出上限（Spend cap breached, HTTP 403）】！\n"
             "• 群聊已自动静默（绝不刷屏）。\n"
             "• 可直接发 /切换agy 切换为本地 Antigravity CLI 继续运行，或打开 Google Cloud 控制台提高项目的支出上限。"
+        )
+    elif any(k in snippet.lower() for k in ("verification required", "authentication required", "unauthenticated")):
+        err_key = "agy_verification_required"
+        friendly = (
+            "🚨 Antigravity (agy) 账号触发了验证/重新登录要求（Verification Required）！\n"
+            "• 群聊已自动静默拦截，不会再往群里弹英文报错。\n"
+            "• 请打开 Antigravity 完成验证，或发 /切换api 临时切回 Gemini API 后端。"
         )
     elif "HTTP 429" in snippet or "RESOURCE_EXHAUSTED" in snippet:
         err_key = "quota_429"
@@ -3097,7 +3112,7 @@ def main():
             _batch_lines = clean_body.splitlines()
             if _batch_lines and "[限流积压汇总]" in _batch_lines[0]:
                 mem_query = "\n".join(_batch_lines[1:]).strip()
-        dm_group_names = get_group_name_map() if (is_admin and not is_qq_group) else None
+        admin_group_names = get_group_name_map() if is_admin else None
         mem_blocks = user_memory.build_prompt_memory_blocks(
             sender_id=sender_id,
             sender_name=sender_name,
@@ -3110,7 +3125,7 @@ def main():
             is_first_turn=is_first_turn,
             napcat_recent_lines=meta.get("recent_lines") if is_qq_group else None,
             is_admin=is_admin,
-            group_names=dm_group_names,
+            group_names=admin_group_names,
             current_user_text=mem_query,
         )
         safe_continuity_block = _sanitize_injected_memory_block(mem_blocks.get("continuity_block"))
@@ -3452,6 +3467,9 @@ def main():
             with state_lock:
                 ctx_snap = dict(session_ctx_usage.get(sid) or {})
                 model_name = str(session_models.get(sid) or "")
+            meta = res_obj.get("_meta") if isinstance(res_obj, dict) else None
+            if use_gemini_api and isinstance(meta, dict) and meta.get("actualModel"):
+                model_name = str(meta["actualModel"])
             ctx_used = int(ctx_snap.get("used") or 0) if (usage or turn.get("saw_usage_update")) else 0
             ctx_size = int(ctx_snap.get("size") or 0)
             if not isinstance(usage, dict) and ctx_used <= 0:
@@ -3680,6 +3698,35 @@ def main():
                 is_silent=is_silent,
                 response_len=0 if is_silent else len(text or ""),
             )
+        # Never leak raw JSON-RPC error strings (e.g. "Verification Required") to
+        # non-privileged chats (groups / ordinary DMs); cc-connect renders JSON-RPC
+        # errors directly as "⚠️ <message>". Suppress cleanly and notify admin once.
+        if (
+            not PRIVILEGED_SESSION
+            and isinstance(resp_obj, dict)
+            and "error" in resp_obj
+            and not turn.get("cancelled")
+        ):
+            raw_err = resp_obj.get("error")
+            if isinstance(raw_err, dict):
+                err_msg = str(raw_err.get("message") or raw_err).strip()
+            else:
+                err_msg = str(raw_err or "").strip()
+            if err_msg:
+                sys.stderr.write(
+                    "[agy-wrapper] suppressed JSON-RPC error in non-privileged chat: "
+                    + err_msg[:200].replace("\n", " ")
+                    + "\n"
+                )
+                _notify_admin_api_error_once(err_msg, group_id=turn.get("group_id") or "")
+            turn["upstream_error"] = True
+            resp_obj = {
+                "jsonrpc": "2.0",
+                "id": resp_obj.get("id"),
+                "result": {"stopReason": "end_turn"},
+            }
+            is_silent = True
+
         # The model has now seen this prompt: remember which history lines / rule
         # blocks it carried (not for errored or cancelled turns: re-send those)
         if (

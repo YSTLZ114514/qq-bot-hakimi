@@ -1590,6 +1590,7 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
             today_usd, month_usd, all_time_usd = _get_spend_usd_cached()
             total_usd = float(cfg.get("credit_initial_spent_usd") or 0.0) + all_time_usd
             alert_msgs: List[str] = []
+            delivered_markers = {}
 
             if daily_cap > 0:
                 dpct = today_usd / daily_cap * 100.0
@@ -1598,24 +1599,21 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
                         f"🔴 哈基米 API 二级降智触发：今日花费 {format_usd(today_usd)}（约 {format_cny(today_usd * cfg['usd_to_cny'])}）"
                         f"已达日预算 {format_usd(daily_cap)} 的 {dpct:.0f}%（≥{tier2_pct}%），群聊已自动降智切换为 {tier2_model}！"
                     )
-                    alerts_sent["daily_200"] = today_key
-                    alerts_sent["daily_100"] = today_key
-                    alerts_sent["daily_80"] = today_key
-                    state_dirty = True
+                    delivered_markers["daily_200"] = today_key
+                    delivered_markers["daily_100"] = today_key
+                    delivered_markers["daily_80"] = today_key
                 elif dpct >= 100.0 and alerts_sent.get("daily_100") != today_key:
                     alert_msgs.append(
                         f"🚨 哈基米 API 预算告警：今日花费 {format_usd(today_usd)}（约 {format_cny(today_usd * cfg['usd_to_cny'])}）"
                         f"已达日上限 {format_usd(daily_cap)}！当前策略：{ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}。"
                     )
-                    alerts_sent["daily_100"] = today_key
-                    alerts_sent["daily_80"] = today_key
-                    state_dirty = True
+                    delivered_markers["daily_100"] = today_key
+                    delivered_markers["daily_80"] = today_key
                 elif warn_pct > 0 and dpct >= warn_pct and alerts_sent.get("daily_80") != today_key:
                     alert_msgs.append(
                         f"⚠️ 哈基米 API 预算提醒：今日花费 {format_usd(today_usd)} 已达日上限 {format_usd(daily_cap)} 的 {dpct:.0f}%。"
                     )
-                    alerts_sent["daily_80"] = today_key
-                    state_dirty = True
+                    delivered_markers["daily_80"] = today_key
 
             if monthly_cap > 0:
                 mpct = month_usd / monthly_cap * 100.0
@@ -1624,24 +1622,21 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
                         f"🔴 哈基米 API 月预算二级降智触发：本月花费 {format_usd(month_usd)}（约 {format_cny(month_usd * cfg['usd_to_cny'])}）"
                         f"已达月预算 {format_usd(monthly_cap)} 的 {mpct:.0f}%（≥{tier2_pct}%），群聊已自动降智切换为 {tier2_model}！"
                     )
-                    alerts_sent["monthly_200"] = month_key
-                    alerts_sent["monthly_100"] = month_key
-                    alerts_sent["monthly_80"] = month_key
-                    state_dirty = True
+                    delivered_markers["monthly_200"] = month_key
+                    delivered_markers["monthly_100"] = month_key
+                    delivered_markers["monthly_80"] = month_key
                 elif mpct >= 100.0 and alerts_sent.get("monthly_100") != month_key:
                     alert_msgs.append(
                         f"🚨 哈基米 API 月预算告警：本月花费 {format_usd(month_usd)}（约 {format_cny(month_usd * cfg['usd_to_cny'])}）"
                         f"已达月上限 {format_usd(monthly_cap)}！当前策略：{ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}。"
                     )
-                    alerts_sent["monthly_100"] = month_key
-                    alerts_sent["monthly_80"] = month_key
-                    state_dirty = True
+                    delivered_markers["monthly_100"] = month_key
+                    delivered_markers["monthly_80"] = month_key
                 elif warn_pct > 0 and mpct >= warn_pct and alerts_sent.get("monthly_80") != month_key:
                     alert_msgs.append(
                         f"⚠️ 哈基米 API 月预算提醒：本月花费 {format_usd(month_usd)} 已达月上限 {format_usd(monthly_cap)} 的 {mpct:.0f}%。"
                     )
-                    alerts_sent["monthly_80"] = month_key
-                    state_dirty = True
+                    delivered_markers["monthly_80"] = month_key
 
             if total_cap > 0:
                 tpct = total_usd / total_cap * 100.0
@@ -1651,28 +1646,27 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
                         f"🔴 哈基米 API 总预算二级触发：累计花费 {format_usd(total_usd)}（约 {format_cny(total_usd * cfg['usd_to_cny'])}）"
                         f"已达总上限 {format_usd(total_cap)} 的 {tpct:.0f}%（≥{tier2_pct}%），群聊已切换为 {tier2_model}！"
                     )
-                    alerts_sent["total_200"] = total_key
-                    alerts_sent["total_100"] = total_key
-                    alerts_sent["total_80"] = total_key
-                    state_dirty = True
+                    delivered_markers["total_200"] = total_key
+                    delivered_markers["total_100"] = total_key
+                    delivered_markers["total_80"] = total_key
                 elif tpct >= 100.0 and alerts_sent.get("total_100") != total_key:
                     alert_msgs.append(
                         f"🚨 哈基米 API 总预算告警：累计花费 {format_usd(total_usd)}（约 {format_cny(total_usd * cfg['usd_to_cny'])}）"
                         f"已达总上限 {format_usd(total_cap)}！当前策略：{ACTION_LABELS.get(cfg['over_budget_action'], cfg['over_budget_action'])}。"
                     )
-                    alerts_sent["total_100"] = total_key
-                    alerts_sent["total_80"] = total_key
-                    state_dirty = True
+                    delivered_markers["total_100"] = total_key
+                    delivered_markers["total_80"] = total_key
                 elif warn_pct > 0 and tpct >= warn_pct and alerts_sent.get("total_80") != total_key:
                     alert_msgs.append(
                         f"⚠️ 哈基米 API 总预算提醒：累计花费 {format_usd(total_usd)} 已达总上限 {format_usd(total_cap)} 的 {tpct:.0f}%。"
                     )
-                    alerts_sent["total_80"] = total_key
-                    state_dirty = True
+                    delivered_markers["total_80"] = total_key
 
             if alert_msgs:
                 res = send_admin_billing_dm(napcat_call, "\n".join(alert_msgs))
                 if res.get("ok"):
+                    alerts_sent.update(delivered_markers)
+                    state_dirty = True
                     actions_taken.append("budget_alert")
 
         # 1b. Decide whether to auto-switch to Antigravity CLI (`agy`) when $300 credit or budget cap is reached.
@@ -1692,8 +1686,11 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
                 hit_reason = f"本月花费 {format_usd(month_usd)} 已达月预算上限 {format_usd(monthly_cap)}"
             if hit_reason:
                 sw_key = f"{today_key}:{total_cap:.2f}:{credit_cap:.2f}"
-                if alerts_sent.get("auto_switch_agy") != sw_key:
-                    alerts_sent["auto_switch_agy"] = sw_key
+                # Reserve this attempt across processes. A failed or interrupted switch
+                # becomes eligible again after the short retry interval.
+                last_attempt = float(state.get("auto_switch_attempt_ts") or 0)
+                if alerts_sent.get("auto_switch_confirmed") != sw_key and not 0 <= now - last_attempt < 300:
+                    state["auto_switch_attempt_ts"] = now
                     state_dirty = True
                     pending_switch_reason = hit_reason
 
@@ -1724,6 +1721,10 @@ def check_and_run_scheduled_tasks(napcat_call: Callable[..., Any]) -> Dict[str, 
             trigger_restart=True,
         )
         if sw_res.get("ok"):
+            with file_lock(BILLING_LOCK_PATH):
+                state = _load_state()
+                state.setdefault("alerts_sent", {})["auto_switch_confirmed"] = sw_key
+                _save_state(state)
             actions_taken.append("auto_switch_agy")
         else:
             send_admin_billing_dm(

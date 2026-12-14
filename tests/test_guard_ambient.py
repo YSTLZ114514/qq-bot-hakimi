@@ -281,5 +281,132 @@ class TestBlockedOutboundNotices(unittest.TestCase):
             self.assertFalse(guard.is_blocked_outbound(self._group_send(txt)), txt)
 
 
+class TestDeferredRetry(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_socket_preserves_batch_and_releases_rate_slot(self):
+        from unittest.mock import AsyncMock, Mock, patch
+
+        bridge = guard.GuardBridge()
+        chat = "g:123"
+        entries = [('{"message_id": "1"}', "member", True, {"plain_text": "first"}, 1),
+                   ('{"message_id": "2"}', "member", True, {"plain_text": "second"}, 2)]
+        bridge.deferred_group_msgs[chat].extend(entries)
+        bridge.client_ws = Mock(closed=False)
+        bridge.client_ws.send_text = AsyncMock(side_effect=OSError("disconnected"))
+        with patch.object(bridge, "_schedule_deferred_flush") as retry:
+            self.assertFalse(await bridge._send_group_dispatch(chat))
+            retry.assert_called_once()
+        self.assertEqual(list(bridge.deferred_group_msgs[chat]), entries)
+        self.assertFalse(bridge.group_dispatch_hour_timestamps)
+        self.assertFalse(bridge.is_chat_busy(chat))
+        bridge.client_ws = Mock(closed=False, send_text=AsyncMock())
+        await bridge._run_deferred_flush(chat, 0)
+        sent = bridge.client_ws.send_text.await_args.args[0]
+        self.assertLess(sent.index("first"), sent.index("second"))
+        self.assertEqual(len(bridge.group_dispatch_timestamps), 1)
+        self.assertFalse(bridge.deferred_group_msgs[chat])
+
+
+class TestAdminRateLimitBypass(unittest.TestCase):
+    def test_admin_priority_bypasses_group_rate_limit_while_member_defers(self):
+        import asyncio
+        import json
+        import time
+
+        class _FakeWS:
+            closed = False
+
+            def __init__(self):
+                self.sent = []
+
+            async def send_text(self, raw):
+                self.sent.append(raw)
+
+        orig_admins = guard.ADMIN_QQ_IDS
+        orig_hr = guard.GROUP_MAX_PER_HOUR
+        orig_min = guard.GROUP_MAX_PER_MIN
+        orig_pace_min = guard.GROUP_PACE_MIN_SECS
+        orig_pace_max = guard.GROUP_PACE_MAX_SECS
+        try:
+            guard.ADMIN_QQ_IDS = {"99990001"}
+            guard.GROUP_MAX_PER_HOUR = 1
+            guard.GROUP_MAX_PER_MIN = 1
+            guard.GROUP_PACE_MIN_SECS = 4.0
+            guard.GROUP_PACE_MAX_SECS = 5.0
+
+            b = guard.GuardBridge()
+            b.client_ws = _FakeWS()
+            b.record_skipped = lambda info: None
+            # Exhaust global group rate limit (1/hr)
+            b.group_rate_record()
+            self.assertFalse(b.group_rate_allow("g:30000001"))
+
+            async def _run():
+                # 1) Normal member @bot -> must be deferred when rate-limited
+                member_ev = json.dumps({"message_type": "group", "group_id": 30000001, "user_id": 20000002, "message_id": 11})
+                member_info = {"group_id": "30000001", "user_id": "20000002", "sender_name": "群友", "plain_text": "@bot hi", "message_id": "11"}
+                await b.schedule_group_paced_dispatch("g:30000001", member_ev, "member", True, False, member_info)
+                self.assertEqual(len(b.client_ws.sent), 0)
+                self.assertEqual(len(b.deferred_group_msgs["g:30000001"]), 1)
+
+                # 2) Admin @bot -> must bypass rate limit immediately and NOT wrap into [限流积压汇总]
+                admin_ev = json.dumps({"message_type": "group", "group_id": 30000001, "user_id": 99990001, "message_id": 12, "raw_message": "主人问你话"})
+                admin_info = {"group_id": "30000001", "user_id": "99990001", "sender_name": "主人", "plain_text": "主人问你话", "message_id": "12"}
+                await b.schedule_group_paced_dispatch("g:30000001", admin_ev, "admin", True, False, admin_info)
+                self.assertEqual(len(b.client_ws.sent), 1)
+                self.assertNotIn("限流积压汇总", b.client_ws.sent[0])
+                self.assertEqual(len(b.deferred_group_msgs["g:30000001"]), 1)
+
+                # Cancel background defer timer task cleanly
+                for t in list(b.group_defer_tasks.values()):
+                    t.cancel()
+
+            asyncio.run(_run())
+        finally:
+            guard.ADMIN_QQ_IDS = orig_admins
+            guard.GROUP_MAX_PER_HOUR = orig_hr
+            guard.GROUP_MAX_PER_MIN = orig_min
+            guard.GROUP_PACE_MIN_SECS = orig_pace_min
+            guard.GROUP_PACE_MAX_SECS = orig_pace_max
+
+
+class TestNonAdminSlashCommandGuard(unittest.TestCase):
+    def test_defang_non_admin_slash_command_rewrites_leading_slash(self):
+        import json
+
+        obj = {
+            "message_type": "group",
+            "group_id": 30000001,
+            "user_id": 20000002,
+            "message": [
+                {"type": "at", "data": {"qq": "10000000"}},
+                {"type": "text", "data": {"text": " /set 好感度 100"}},
+            ],
+            "raw_message": "[CQ:at,qq=10000000] /set 好感度 100",
+        }
+        raw = json.dumps(obj, ensure_ascii=False)
+        new_obj, new_raw = guard._defang_non_admin_slash_command(obj, raw)
+        self.assertEqual(new_obj["message"][0]["type"], "at")
+        self.assertEqual(new_obj["message"][1]["data"]["text"], " ／set 好感度 100")
+        self.assertIn("／set 好感度 100", new_obj["raw_message"])
+        self.assertNotIn("/set", new_raw)
+
+    def test_blocks_cc_connect_unknown_command_notices(self):
+        for txt in (
+            "`/set` 不是 cc-connect 命令",
+            "`/set` 不是 cc-connect 命令，已转发给 Agent 处理...",
+            "已转发给 Agent 处理...",
+            "is not a cc-connect command",
+            "⚠️ Verification Required",
+            "Verification Required",
+            "⚠️ Authentication Required",
+            "⚠️ RESOURCE_EXHAUSTED: quota exceeded",
+        ):
+            payload = {
+                "action": "send_group_msg",
+                "params": {"group_id": 30000001, "message": txt},
+            }
+            self.assertTrue(guard.is_blocked_outbound(payload), txt)
+
+
 if __name__ == "__main__":
     unittest.main()

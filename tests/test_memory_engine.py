@@ -4747,6 +4747,150 @@ class TestMemoryRegressionPaths(_MemoryTestBase):
         backlogged = consolidate._find_backlogged_chat_keys(db_path=self.db_path)
         self.assertIn("g:999001", backlogged)
 
+    def test_admin_cross_group_recall_in_group_chat_and_dm_isolation(self) -> None:
+        now = int(datetime.datetime(2026, 6, 10, 15, 0, tzinfo=db.TZ_CN).timestamp())
+        admin_uid = "99990001"
+        member_uid = "20000002"
+        gid_a = "900001"
+        gid_b = "900002"
+        gnames = {gid_a: "日常测试群", gid_b: "火影交流群"}
+
+        self.seed_memory(
+            scope=f"group:{gid_a}",
+            owner_uid="",
+            group_id=gid_a,
+            kind="group_event",
+            text="日常群今天讨论了午饭吃麻辣烫",
+            keywords=["午饭", "麻辣烫"],
+            created_at=now - 600,
+            last_mentioned_ts=now - 600,
+        )
+        self.seed_memory(
+            scope=f"group:{gid_b}",
+            owner_uid="",
+            group_id=gid_b,
+            kind="group_event",
+            text="火影群今天在激烈讨论宇智波鼬和卡卡西谁更强",
+            keywords=["宇智波鼬", "卡卡西"],
+            created_at=now - 300,
+            last_mentioned_ts=now - 300,
+        )
+        self.seed_raw_message(
+            chat_key=f"g:{gid_b}",
+            scope=f"group:{gid_b}",
+            group_id=gid_b,
+            sender_uid="30000003",
+            sender_name="鸣人粉",
+            text="宇智波鼬的万花筒写轮眼太帅了",
+            ts=now - 120,
+            distilled=0,
+        )
+        # Private DM secrets that MUST NEVER leak into any group chat
+        self.seed_memory(
+            scope=f"dm:{admin_uid}",
+            owner_uid=admin_uid,
+            kind="stable",
+            text="主人私聊秘密暗号ALPHA999关于火影群",
+            keywords=["ALPHA999", "火影群"],
+            created_at=now - 200,
+            last_mentioned_ts=now - 200,
+        )
+        self.seed_memory(
+            scope=f"dm:{member_uid}",
+            owner_uid=member_uid,
+            kind="stable",
+            text="他人私聊秘密BETA888关于火影群",
+            keywords=["BETA888", "火影群"],
+            created_at=now - 200,
+            last_mentioned_ts=now - 200,
+        )
+
+        # 1) Admin in Group A explicitly asking about 火影群 -> gets briefing, zero DM leakage
+        res_named = retrieve.build_recall_blocks(
+            sender_id=admin_uid,
+            sender_name="主人",
+            query="你知道别的群发送什么事情了吗，说说那个火影群的",
+            is_group=True,
+            group_id=gid_a,
+            admin_ids={admin_uid},
+            is_admin=True,
+            group_names=gnames,
+            db_path=self.db_path,
+            now_ts=now,
+            record_trace=False,
+            apply_session_dedup=False,
+        )
+        self.assertTrue(res_named["gate_info"].get("admin_cross_group"))
+        self.assertIn("管理员跨群查询", res_named["briefing_block"])
+        self.assertIn("宇智波鼬", res_named["briefing_block"])
+        self.assertNotIn("ALPHA999", res_named["combined_block"])
+        self.assertNotIn("BETA888", res_named["combined_block"])
+        self.assertFalse(
+            any(sc.startswith("dm:") for sc in res_named["gate_info"].get("allowed_scopes", []))
+        )
+
+        # 2) Admin in Group A asking generically about other groups -> includes Group B, excludes Group A
+        res_other = retrieve.build_recall_blocks(
+            sender_id=admin_uid,
+            sender_name="主人",
+            query="别的群今天发生啥了",
+            is_group=True,
+            group_id=gid_a,
+            admin_ids={admin_uid},
+            is_admin=True,
+            group_names=gnames,
+            db_path=self.db_path,
+            now_ts=now,
+            record_trace=False,
+            apply_session_dedup=False,
+        )
+        self.assertTrue(res_other["gate_info"].get("admin_cross_group"))
+        self.assertIn(gid_b, res_other["gate_info"].get("briefing_groups", []))
+        self.assertNotIn(gid_a, res_other["gate_info"].get("briefing_groups", []))
+        self.assertFalse(
+            any(sc.startswith("dm:") for sc in res_other["gate_info"].get("allowed_scopes", []))
+        )
+
+        # 3) Admin in Group A casually mentioning current group -> must NOT trigger cross-group briefing
+        res_casual = retrieve.build_recall_blocks(
+            sender_id=admin_uid,
+            sender_name="主人",
+            query="群里今天好热闹啊",
+            is_group=True,
+            group_id=gid_a,
+            admin_ids={admin_uid},
+            is_admin=True,
+            group_names=gnames,
+            db_path=self.db_path,
+            now_ts=now,
+            record_trace=False,
+            apply_session_dedup=False,
+        )
+        self.assertFalse(res_casual["gate_info"].get("admin_cross_group"))
+        self.assertEqual(res_casual["briefing_block"], "")
+        self.assertNotIn("宇智波鼬", res_casual["combined_block"])
+
+        # 4) Non-admin member in Group A asking about 火影群 -> strictly isolated, zero leak
+        res_member = retrieve.build_recall_blocks(
+            sender_id=member_uid,
+            sender_name="普通群友",
+            query="你知道别的群发生了什么吗，说说那个火影群的",
+            is_group=True,
+            group_id=gid_a,
+            admin_ids={admin_uid},
+            is_admin=False,
+            group_names=gnames,
+            db_path=self.db_path,
+            now_ts=now,
+            record_trace=False,
+            apply_session_dedup=False,
+        )
+        self.assertFalse(res_member["gate_info"].get("admin_cross_group"))
+        self.assertEqual(res_member["briefing_block"], "")
+        self.assertNotIn("宇智波鼬", res_member["combined_block"])
+        self.assertNotIn("ALPHA999", res_member["combined_block"])
+        self.assertNotIn("BETA888", res_member["combined_block"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

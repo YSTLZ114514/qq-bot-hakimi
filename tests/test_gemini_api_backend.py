@@ -204,6 +204,25 @@ class TestGeminiApiBackend(unittest.TestCase):
                 self.assertEqual(send.call_args.args[0]["result"]["usage"], res["usage"])
             save.assert_not_called()
 
+    def test_fallback_recovery_and_cancel_report_each_generations_usage(self):
+        server = gemini_acp_backend.GeminiAcpServer()
+        st = gemini_acp_backend.SessionState("test", "workspace", "primary", "low")
+        usage = {"totalTokens": 123}
+        for model, cancel in [("fallback", False), ("primary", False), ("primary", True)]:
+            def generate(*args, **kwargs):
+                if cancel:
+                    st.cancel_event.set()
+                return {"ok": True, "model": model, "usage": usage, "text": "hello"}
+            with patch.object(gemini_api_client, "generate_content", side_effect=generate), patch.object(
+                server, "send"
+            ) as send, patch.object(st, "save"):
+                server._run_prompt_serial(1, st, [{"type": "text", "text": "hello"}])
+                result = send.call_args.args[0]["result"]
+                self.assertEqual(result["_meta"]["actualModel"], model)
+                self.assertEqual(result["usage"], usage)
+                self.assertEqual(result["stopReason"], "cancelled" if cancel else "end_turn")
+        self.assertEqual(len(st.contents), 4)
+
     def test_web_search_permission_errors_disable_search(self):
         plugins, permissions = Mock(), Mock()
         with patch.object(gemini_api_client, "web_search_env_enabled", return_value=True), patch.object(

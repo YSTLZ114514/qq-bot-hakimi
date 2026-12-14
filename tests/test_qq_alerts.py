@@ -36,6 +36,66 @@ class TestAlerts(unittest.IsolatedAsyncioTestCase):
             with self.subTest(prefix=ascii(prefix), layer='guard'):
                 self.assertTrue(guard.is_blocked_outbound(send(text)))
 
+    async def test_network_notice_before_split(self):
+        text = '⚠ There was a network issue connecting to the server, please try again.'
+        obj = send(text)
+        first, rest = guard.split_outbound_for_bubbles(obj, min_chars=25, max_parts=2)
+        self.assertEqual(rest, ['please try again.'])
+        b = guard.GuardBridge()
+        b.client_ws = Mock(closed=False, send_text=AsyncMock())
+        b.upstream_ws = Mock(closed=False, send_text=AsyncMock())
+        with patch.object(guard, '_history_archive_enabled', return_value=False), \
+             patch.object(guard, '_plugin_enabled', return_value=False), \
+             patch.object(guard, '_apply_ws_outbound_hooks', side_effect=lambda o,r,c: (o,r,False)), \
+             patch.object(guard, 'split_outbound_for_bubbles', return_value=(obj, [])) as split:
+            await b.handle_client_message(json.dumps(obj))
+        b.upstream_ws.send_text.assert_not_awaited()
+        split.assert_not_called()
+        b.client_ws.send_text.assert_awaited_once()
+        self.assertEqual(json.loads(b.client_ws.send_text.await_args.args[0])['echo'], 'test')
+        self.assertFalse(b.pending_send_echoes)
+        for part in (first, send(rest[0])):
+            await b.handle_client_message(json.dumps(part))
+        b.upstream_ws.send_text.assert_not_awaited()
+        self.assertEqual(b.client_ws.send_text.await_count, 3)
+
+    async def test_network_retry_fragment_not_sent_over_http(self):
+        b = guard.GuardBridge()
+        b.active_send_counts['g:123'] = 1
+        with patch.object(guard.asyncio, 'sleep', new_callable=AsyncMock), \
+             patch.object(guard, '_napcat_http_post', return_value=(True, {}, '')) as post:
+            await b._send_split_followups('g:123', '123', '', False, ['please try again.', '下次见'])
+        post.assert_called_once_with('/send_group_msg', {'group_id': 123, 'message': '下次见'}, 6.0)
+        self.assertEqual(b.active_send_counts['g:123'], 0)
+
+    def test_network_error_variants_and_normal_chat(self):
+        base = 'There was a network issue connecting to the server'
+        for text in [base, '⚠ ' + base + ', please try again.', '⚠️ ' + base + '.\nPlease try again.',
+                     base.upper() + ', PLEASE TRY AGAIN LATER.', 'please try again.', 'Please try again later.']:
+            with self.subTest(text=text):
+                self.assertTrue(wrapper.is_upstream_error_text(text))
+                self.assertTrue(guard.is_blocked_outbound(send('[CQ:reply,id=9]' + text)))
+                self.assertTrue(guard.is_blocked_outbound(send([
+                    {'type': 'reply', 'data': {'id': '9'}},
+                    {'type': 'text', 'data': {'text': text[:15]}},
+                    {'type': 'text', 'data': {'text': text[15:]}},
+                ])))
+        for text in ['please try again tomorrow.', '刚才看到 ' + base, base + ' yesterday, but I fixed it.',
+                     '⚠️ 服务器明天维护', 'I had a network issue.']:
+            self.assertFalse(guard.is_blocked_outbound(send(text)))
+            self.assertFalse(wrapper.is_upstream_error_text(text))
+
+    def test_network_alert_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(wrapper, 'ADMIN_QQ_IDS', {'12345'}), \
+             patch.object(wrapper, '_API_ERR_ALERT_FILE', str(Path(tmp) / 'alerts.json')), \
+             patch.object(wrapper.onebot_common, 'napcat_api_post', return_value=(True, {}, '')) as post:
+            wrapper._notify_admin_api_error_once('⚠ There was a network issue connecting to the server')
+            wrapper._notify_admin_api_error_once('please try again.')
+            wrapper._notify_admin_api_error_once('agent executor error: request failed: Post "https://example.org": EOF')
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(post.call_args.args[2], '/send_private_msg')
+            self.assertIn('网络连接', post.call_args.args[3]['message'])
+
     def test_quoted_notice(self):
         self.assertTrue(guard.is_blocked_outbound(send('[CQ:reply,id=101]⚠️ Authentication Required')))
 

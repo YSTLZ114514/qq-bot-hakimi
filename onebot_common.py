@@ -27,6 +27,20 @@ ARG_TOKEN_RE = re.compile(
     r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s\]]+))'
 )
 
+# agy may emit a network failure as ordinary reply text. Either half can
+# also arrive as its own bubble, so match the whole notice or either part.
+_NETWORK_FAILURE = r"there was a network issue connecting to the server"
+_RETRY_HINT = r"please try again(?: later)?"
+_AGY_NETWORK_NOTICE_RE = re.compile(
+    rf"(?:⚠[\ufe0e\ufe0f]?\s*)?(?:{_NETWORK_FAILURE}(?:(?:\s*[,.:]\s*|\s+){_RETRY_HINT})?|{_RETRY_HINT})[.,!]?",
+    re.IGNORECASE,
+)
+
+
+def is_agy_network_notice(text: str) -> bool:
+    return _AGY_NETWORK_NOTICE_RE.fullmatch(text.strip()) is not None
+
+
 # Canonical system tag pattern injected by wrapper/history/memory/plugins.
 # Neutralized when appearing inside untrusted user text or archived chat history.
 FAKE_TAG_RE = re.compile(

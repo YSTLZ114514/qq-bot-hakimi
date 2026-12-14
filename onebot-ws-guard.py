@@ -953,7 +953,7 @@ def is_blocked_outbound(obj: dict) -> bool:
     notice = txt.strip()
     if isinstance(params.get("message"), str) and str(params.get("auto_escape")).lower() != "true":
         notice = re.sub(r"^\[CQ:reply,[^\]]+\]\s*", "", notice, count=1)
-    if _UPSTREAM_LEAK_OUTBOUND_RE.match(notice):
+    if _UPSTREAM_LEAK_OUTBOUND_RE.match(notice) or onebot_common.is_agy_network_notice(notice):
         return True
     return False
 
@@ -1647,6 +1647,9 @@ class GuardBridge:
         endpoint = "/send_private_msg" if is_dm else "/send_group_msg"
         try:
             for chunk in texts:
+                # Follow-ups use HTTP directly, bypassing handle_client_message.
+                if onebot_common.is_agy_network_notice(chunk):
+                    continue
                 lo = max(0.2, float(SPLIT_DELAY_MIN_SECS))
                 hi = max(lo, float(SPLIT_DELAY_MAX_SECS))
                 # Slightly longer pause for longer bubbles, capped nicely

@@ -304,7 +304,7 @@ def is_upstream_error_text(text):
     s = text.strip()
     if any(s.startswith(p) for p in _GEMINI_ERR_PREFIXES):
         return True
-    if _AGENT_EXEC_ERROR_RE.match(s):
+    if _AGENT_EXEC_ERROR_RE.match(s) or onebot_common.is_agy_network_notice(s):
         return True
     if "unspecified provider stop reason" in s.lower() and "output retries exhausted" in s.lower() and not CJK_CHAR_RE.search(s):
         return True
@@ -345,11 +345,15 @@ def _notify_admin_api_error_once(err_text, group_id=""):
             "⚠️ Gemini API 触发了限流/配额耗尽（HTTP 429），群聊已自动静默不刷屏。\n"
             f"详情：{snippet[:240]}"
         )
-    elif "Network error" in snippet or "timed out" in snippet or "HTTP 408" in snippet:
+    elif (
+        onebot_common.is_agy_network_notice(snippet)
+        or any(k in snippet.lower() for k in ("network error", "timed out", "http 408"))
+        or ("request failed" in snippet.lower() and "EOF" in snippet)
+    ):
         err_key = "network_err"
         friendly = (
-            "⚠️ Gemini API 网络连接失败/超时（请检查本机 VPN 代理端口 127.0.0.1:7897 是否运行），群聊已自动静默不刷屏。\n"
-            f"详情：{snippet[:240]}"
+            "⚠️ 模型服务网络连接中断或超时，已拦截群聊报错。"
+            "如果持续出现，请检查网络、代理节点和模型服务状态。"
         )
     else:
         err_key = "other_api_err"

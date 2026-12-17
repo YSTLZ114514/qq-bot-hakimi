@@ -663,25 +663,6 @@ _IDLE_RESET_OUTBOUND_RE = re.compile(
     r")$"
 )
 
-# Belt-and-suspenders filter for agy/CLI raw executor error leaks in outbound QQ messages.
-_UPSTREAM_LEAK_OUTBOUND_RE = re.compile(
-    r"^(?:⚠[\ufe0e\ufe0f]?\s*)?(?:"
-    r"agent executor error\s*:"
-    r"|A response attempt was discarded\b"
-    r"|Output retries exhausted after \d+ attempts\b"
-    r"|(?:Account )?Verification Required\b"
-    r"|Authentication Required\b"
-    r"|UNAUTHENTICATED\b"
-    r"|PERMISSION_DENIED\b"
-    r"|RESOURCE_EXHAUSTED\b"
-    r"|Quota exceeded\b"
-    r"|Rate limit exceeded\b"
-    r"|Too Many Requests\b"
-    r"|Service Unavailable\b"
-    r")",
-    re.IGNORECASE,
-)
-
 # cc-connect's permission prompt and its "still waiting" hint (core/i18n.go
 # MsgPermissionPrompt / MsgPermissionHint) both end with this choice line.
 # While one is outstanding the turn is blocked on the user's reply, so that
@@ -952,10 +933,8 @@ def is_blocked_outbound(obj: dict) -> bool:
     # already had all non-text segments removed by extract_outbound_text.
     notice = txt.strip()
     if isinstance(params.get("message"), str) and str(params.get("auto_escape")).lower() != "true":
-        notice = re.sub(r"^\[CQ:reply,[^\]]+\]\s*", "", notice, count=1)
-    if _UPSTREAM_LEAK_OUTBOUND_RE.match(notice) or onebot_common.is_agy_network_notice(notice):
-        return True
-    return False
+        notice = re.sub(r"^(?:\[CQ:(?:reply|at),[^\]]+\]\s*)+", "", notice)
+    return onebot_common.is_upstream_error_text(notice)
 
 
 def is_permission_prompt(params: dict) -> bool:
@@ -1648,7 +1627,7 @@ class GuardBridge:
         try:
             for chunk in texts:
                 # Follow-ups use HTTP directly, bypassing handle_client_message.
-                if onebot_common.is_agy_network_notice(chunk):
+                if is_blocked_outbound({"action": endpoint[1:], "params": {"message": chunk}}):
                     continue
                 lo = max(0.2, float(SPLIT_DELAY_MIN_SECS))
                 hi = max(lo, float(SPLIT_DELAY_MAX_SECS))
@@ -3090,6 +3069,10 @@ class GuardBridge:
                 max_parts=SPLIT_REPLY_MAX_PARTS,
             )
             if followups:
+                if is_blocked_outbound(first_obj):
+                    self._cleanup_send_echo(echo)
+                    await self.ack_dropped_send(echo)
+                    return
                 obj = first_obj
                 raw = json.dumps(obj, ensure_ascii=False)
                 split_followups = followups

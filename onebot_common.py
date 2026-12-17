@@ -41,6 +41,78 @@ def is_agy_network_notice(text: str) -> bool:
     return _AGY_NETWORK_NOTICE_RE.fullmatch(text.strip()) is not None
 
 
+# cc-connect can render an ACP failure as a normal QQ send. Match the
+# protocol envelope even for new provider statuses and localized messages.
+_NOTICE_PREFIX_RE = re.compile(
+    r"^(?:\[(?:引用|回复(?:消息)?)#-?\d+\]\s*)?(?:⚠[\ufe0e\ufe0f]?\s*)?"
+)
+_STATUS_NOTICE_RE = re.compile(
+    r"^(?:[A-Z][A-Z0-9_]*\s*\(\s*code\s+[45]\d{2}\s*\)"
+    r"|(?:FAILED_PRECONDITION|RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|DEADLINE_EXCEEDED)\b"
+    r"|HTTP(?:/\d(?:\.\d)?)?\s+[45]\d{2}\s*[:：]"
+    r'|\{\s*"short_error"\s*:)',
+    re.IGNORECASE,
+)
+# The bubble splitter can separate "User" from the rest of this sentence.
+_LOCATION_NOTICE_RE = re.compile(
+    r"(?:user\s+)?location is not supported for (?:the )?API use[.!]?", re.IGNORECASE
+)
+
+
+# Upstream (Antigravity / Gemini) error or safety-block text that sometimes comes
+# back as if it were the model's reply. Anchored at the start so a normal answer
+# that merely mentions such an error is left alone.
+UPSTREAM_ERROR_RE = re.compile(
+    r"^\s*(?:⚠[\ufe0e\ufe0f]?\s*)?(?:"
+    r"The prompt could not be submitted"
+    r"|The prompt contains sensitive words"
+    r"|An? (?:internal|unexpected|unknown) error (?:has )?occurred"
+    r"|Something went wrong"
+    r"|Request failed"
+    r"|failed to construct executor\s*:"
+    r"|agent executor error\s*:"
+    r"|A response attempt was discarded\b"
+    r"|Output retries exhausted\b"
+    r"|(?:Account )?Verification Required\b"
+    r"|Authentication Required\b"
+    r"|UNAUTHENTICATED\b"
+    r"|PERMISSION_DENIED\b"
+    r"|Quota exceeded\b"
+    r"|Rate limit exceeded\b"
+    r"|Too Many Requests\b"
+    r"|Service Unavailable\b"
+    r"|(?:API )?Error\s*[:：]?\s*\d{3}\b"
+    r"|\{\s*\"error\""
+    r"|RESOURCE_EXHAUSTED"
+    r")",
+    re.IGNORECASE,
+)
+_AGENT_EXEC_ERROR_RE = re.compile(r"^\s*(?:⚠[\ufe0e\ufe0f]?\s*)?agent executor error\s*:", re.IGNORECASE)
+CJK_CHAR_RE = re.compile(r"[一-鿿]")
+
+
+_GEMINI_ERR_PREFIXES = ("[Gemini API 错误]", "[Gemini API 内部异常]")
+
+
+def is_upstream_error_text(text):
+    """Detect raw upstream errors (both English ACP errors and Gemini API backend error tags)."""
+    if not text:
+        return False
+    raw = text.strip()
+    s = _NOTICE_PREFIX_RE.sub("", raw)
+    if "⚠" in raw[:len(raw) - len(s)] and UPSTREAM_ERROR_RE.match(s):
+        return True
+    if _STATUS_NOTICE_RE.match(s) or _LOCATION_NOTICE_RE.fullmatch(s):
+        return True
+    if any(s.startswith(p) for p in _GEMINI_ERR_PREFIXES):
+        return True
+    if _AGENT_EXEC_ERROR_RE.match(s) or is_agy_network_notice(s):
+        return True
+    if "unspecified provider stop reason" in s.lower() and "output retries exhausted" in s.lower() and not CJK_CHAR_RE.search(s):
+        return True
+    return bool(UPSTREAM_ERROR_RE.match(s)) and not CJK_CHAR_RE.search(s)
+
+
 # Canonical system tag pattern injected by wrapper/history/memory/plugins.
 # Neutralized when appearing inside untrusted user text or archived chat history.
 FAKE_TAG_RE = re.compile(

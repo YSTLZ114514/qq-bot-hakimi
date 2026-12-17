@@ -263,52 +263,7 @@ FORWARD_MIN_LINES = int(os.environ.get("FORWARD_MIN_LINES", "12") or 12)
 
 # Short reply sent when a turn is cancelled for trying to use a local tool
 BLOCKED_TOOL_REPLY = os.environ.get("BLOCKED_TOOL_REPLY", "这个不行").strip() or "这个不行"
-# Upstream (Antigravity / Gemini) error or safety-block text that sometimes comes
-# back as if it were the model's reply. Anchored at the start so a normal answer
-# that merely mentions such an error is left alone.
-UPSTREAM_ERROR_RE = re.compile(
-    r"^\s*(?:⚠[\ufe0e\ufe0f]?\s*)?(?:"
-    r"The prompt could not be submitted"
-    r"|The prompt contains sensitive words"
-    r"|An? (?:internal|unexpected|unknown) error (?:has )?occurred"
-    r"|Something went wrong"
-    r"|Request failed"
-    r"|agent executor error\s*:"
-    r"|A response attempt was discarded\b"
-    r"|Output retries exhausted\b"
-    r"|(?:Account )?Verification Required\b"
-    r"|Authentication Required\b"
-    r"|UNAUTHENTICATED\b"
-    r"|PERMISSION_DENIED\b"
-    r"|Quota exceeded\b"
-    r"|Rate limit exceeded\b"
-    r"|Too Many Requests\b"
-    r"|Service Unavailable\b"
-    r"|(?:API )?Error\s*[:：]?\s*\d{3}\b"
-    r"|\{\s*\"error\""
-    r"|RESOURCE_EXHAUSTED"
-    r")",
-    re.IGNORECASE,
-)
-_AGENT_EXEC_ERROR_RE = re.compile(r"^\s*(?:⚠[\ufe0e\ufe0f]?\s*)?agent executor error\s*:", re.IGNORECASE)
-CJK_CHAR_RE = re.compile(r"[一-鿿]")
-
-
-_GEMINI_ERR_PREFIXES = ("[Gemini API 错误]", "[Gemini API 内部异常]")
-
-
-def is_upstream_error_text(text):
-    """Detect raw upstream errors (both English ACP errors and Gemini API backend error tags)."""
-    if not text:
-        return False
-    s = text.strip()
-    if any(s.startswith(p) for p in _GEMINI_ERR_PREFIXES):
-        return True
-    if _AGENT_EXEC_ERROR_RE.match(s) or onebot_common.is_agy_network_notice(s):
-        return True
-    if "unspecified provider stop reason" in s.lower() and "output retries exhausted" in s.lower() and not CJK_CHAR_RE.search(s):
-        return True
-    return bool(UPSTREAM_ERROR_RE.match(s)) and not CJK_CHAR_RE.search(s)
+is_upstream_error_text = onebot_common.is_upstream_error_text
 
 
 _API_ERR_ALERT_FILE = os.path.join(_SCRIPT_DIR, "data", "last_api_error_alert.json")
@@ -320,7 +275,10 @@ def _notify_admin_api_error_once(err_text, group_id=""):
     if not ADMIN_QQ_IDS:
         return
     snippet = str(err_text or "").strip().replace("\r", " ")
-    if "Spend cap breached" in snippet:
+    if "location is not supported for" in snippet.lower():
+        err_key = "unsupported_location"
+        friendly = "模型服务拒绝了当前地区的请求（400），已拦截群聊报错。请核对服务支持地区和账号可用性。"
+    elif "Spend cap breached" in snippet:
         err_key = "spend_cap_403"
         # The API client records actual HTTP 403 responses. Only the scheduler
         # switches backends, so concurrent sessions cannot trigger duplicate restarts.
@@ -3534,11 +3492,12 @@ def main():
                             text = text.replace(token, "").strip()
                             if NO_REPLY_ONLY_RE.match(text):
                                 text = ""
-                        if is_upstream_error_text(text):
+                        upstream_error = is_upstream_error_text(text)
+                        if upstream_error:
                             # The prompt may never have reached the model: keep the
                             # prompt diet uncommitted so the next turn re-sends it
                             turn["upstream_error"] = True
-                        if not PRIVILEGED_SESSION and is_upstream_error_text(text):
+                        if not PRIVILEGED_SESSION and upstream_error:
                             # Never forward raw upstream errors to a group / ordinary DM,
                             # and stay completely silent in groups (no error spam!) while
                             # sending at most 1 throttled DM alert to the admin.

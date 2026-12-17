@@ -36,11 +36,38 @@ class TestAlerts(unittest.IsolatedAsyncioTestCase):
             with self.subTest(prefix=ascii(prefix), layer='guard'):
                 self.assertTrue(guard.is_blocked_outbound(send(text)))
 
+    async def test_location_rejection_before_split(self):
+        text = '⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.'
+        await self.check_blocked_bubbles(text, 'location is not supported for the API use.')
+
+    def test_status_envelopes_and_quoted_messages(self):
+        for text in [
+            '⚠️ FAILED_PRECONDITION (code 400): User',
+            'location is not supported for the API use.',
+            '[回复消息#-345] ⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.',
+            'NEW_PROVIDER_STATUS (code 503): 暂时不可用',
+            '⚠ failed to construct executor: unknown model key',
+            '⚠️ INVALID_ARGUMENT (code 400): request failed',
+            '{"short_error":"error","error_code":400}',
+        ]:
+            with self.subTest(text=text):
+                self.assertTrue(wrapper.is_upstream_error_text(text))
+                self.assertTrue(guard.is_blocked_outbound(send('[CQ:reply,id=1][CQ:at,qq=2] ' + text)))
+                self.assertTrue(guard.is_blocked_outbound(send([
+                    {'type': 'reply', 'data': {'id': '1'}},
+                    {'type': 'text', 'data': {'text': text}},
+                ])))
+        for text in ['我遇到 FAILED_PRECONDITION (code 400)', '⚠ 今天下雨', 'User location is important.']:
+            self.assertFalse(guard.is_blocked_outbound(send(text)))
+
     async def test_network_notice_before_split(self):
         text = '⚠ There was a network issue connecting to the server, please try again.'
+        await self.check_blocked_bubbles(text, 'please try again.')
+
+    async def check_blocked_bubbles(self, text, tail):
         obj = send(text)
         first, rest = guard.split_outbound_for_bubbles(obj, min_chars=25, max_parts=2)
-        self.assertEqual(rest, ['please try again.'])
+        self.assertEqual(rest, [tail])
         b = guard.GuardBridge()
         b.client_ws = Mock(closed=False, send_text=AsyncMock())
         b.upstream_ws = Mock(closed=False, send_text=AsyncMock())
@@ -64,7 +91,9 @@ class TestAlerts(unittest.IsolatedAsyncioTestCase):
         b.active_send_counts['g:123'] = 1
         with patch.object(guard.asyncio, 'sleep', new_callable=AsyncMock), \
              patch.object(guard, '_napcat_http_post', return_value=(True, {}, '')) as post:
-            await b._send_split_followups('g:123', '123', '', False, ['please try again.', '下次见'])
+            await b._send_split_followups('g:123', '123', '', False, [
+                'please try again.', 'location is not supported for the API use.', '下次见',
+            ])
         post.assert_called_once_with('/send_group_msg', {'group_id': 123, 'message': '下次见'}, 6.0)
         self.assertEqual(b.active_send_counts['g:123'], 0)
 

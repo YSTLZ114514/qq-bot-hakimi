@@ -319,3 +319,7 @@ python3 build_packages.py
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## 许可范围
+
+本仓库中由 YSTLZ114514 有权授权的原创部分采用 [MITNC-1.0](LICENSE)，排除 Anthropic 等协议列明的主体，其他使用者可按条款商用。上游代码和第三方内容沿用各自许可，既有授权保持有效。
